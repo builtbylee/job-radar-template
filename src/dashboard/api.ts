@@ -1,0 +1,213 @@
+// Authenticated JSON API for the dashboard. Every handler assumes the request
+// has already passed Access verification in handler.ts. Mutations additionally
+// require same-origin JSON requests and a double-submit CSRF token.
+
+import type { DashboardEnv } from "./types";
+import { mutationRequestError } from "./csrf";
+import {
+  archiveSecondaryContact,
+  CatalogMutationError,
+  createCatalogSource,
+  createSecondaryContact,
+  exportCatalog,
+  setCatalogSourceArchived,
+  updateCatalogSource,
+  updateSecondaryContact,
+  validateCatalogSource,
+  replaceTargetLocations,
+} from "./mutations";
+import {
+  getOverview,
+  getCompanies,
+  getCompanyDetail,
+  getJobs,
+  parseJobsQuery,
+  getContacts,
+  getIncidents,
+  getOutreach,
+  getSettings,
+  clampLimit,
+  clampOffset,
+} from "./queries";
+
+function json(
+  data: unknown,
+  status = 200,
+  extraHeaders?: HeadersInit,
+): Response {
+  const headers = new Headers(extraHeaders);
+  headers.set("content-type", "application/json; charset=utf-8");
+  headers.set("cache-control", "no-store");
+  headers.set("x-content-type-options", "nosniff");
+  return new Response(JSON.stringify(data), {
+    status,
+    // Personal contact data must never be cached by shared caches.
+    headers,
+  });
+}
+
+/**
+ * Handle a `/dashboard/api/*` request. Returns a Response, or null if the path
+ * is not an API path (so the caller can try HTML routes).
+ */
+export function isDashboardApiPath(path: string): boolean {
+  return path.startsWith("/dashboard/api/");
+}
+
+export async function handleDashboardApi(
+  request: Request,
+  env: DashboardEnv,
+  actor: string,
+): Promise<Response | null> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (!isDashboardApiPath(path)) {
+    return null;
+  }
+  const mutating = request.method !== "GET";
+  if (mutating) {
+    const requestError = mutationRequestError(request);
+    if (requestError) {
+      return json({ error: requestError }, 403);
+    }
+  }
+
+  try {
+    if (
+      path === "/dashboard/api/catalog/validate" &&
+      request.method === "POST"
+    ) {
+      return json(await validateCatalogSource(request, env));
+    }
+    if (path === "/dashboard/api/catalog/export" && request.method === "GET") {
+      return json(await exportCatalog(env), 200, {
+        "content-disposition":
+          'attachment; filename="job-radar-catalog.json"',
+      });
+    }
+    if (path === "/dashboard/api/overview") {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      return json(await getOverview(env));
+    }
+    if (path === "/dashboard/api/companies") {
+      if (request.method === "POST") {
+        return json(await createCatalogSource(request, env, actor), 201);
+      }
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      return json({ rows: await getCompanies(env) });
+    }
+    if (path.startsWith("/dashboard/api/companies/")) {
+      const suffix = path.slice("/dashboard/api/companies/".length);
+      const segments = suffix.split("/").map((segment) => decodeURIComponent(segment));
+      const key = segments[0] ?? "";
+      if (!key) return json({ error: "missing company" }, 400);
+
+      if (segments.length === 1) {
+        if (request.method === "PUT") {
+          return json(await updateCatalogSource(request, env, actor, key));
+        }
+        if (request.method !== "GET") {
+          return json({ error: "method not allowed" }, 405);
+        }
+        const detail = await getCompanyDetail(env, key);
+        if (!detail.base) return json({ error: "company not found" }, 404);
+        return json(detail);
+      }
+
+      if (
+        segments.length === 2 &&
+        segments[1] === "archive" &&
+        request.method === "POST"
+      ) {
+        return json(
+          await setCatalogSourceArchived(request, env, actor, key, true),
+        );
+      }
+      if (
+        segments.length === 2 &&
+        segments[1] === "restore" &&
+        request.method === "POST"
+      ) {
+        return json(
+          await setCatalogSourceArchived(request, env, actor, key, false),
+        );
+      }
+      if (
+        segments.length === 2 &&
+        segments[1] === "secondary-contacts" &&
+        request.method === "POST"
+      ) {
+        return json(
+          await createSecondaryContact(request, env, actor, key),
+          201,
+        );
+      }
+      if (
+        segments.length === 3 &&
+        segments[1] === "secondary-contacts"
+      ) {
+        const id = Number.parseInt(segments[2] ?? "", 10);
+        if (!Number.isSafeInteger(id) || id < 1) {
+          return json({ error: "invalid contact" }, 400);
+        }
+        if (request.method === "PUT") {
+          return json(
+            await updateSecondaryContact(request, env, actor, key, id),
+          );
+        }
+        if (request.method === "DELETE") {
+          return json(
+            await archiveSecondaryContact(request, env, actor, key, id),
+          );
+        }
+      }
+      return json({ error: "not found" }, 404);
+    }
+    if (path === "/dashboard/api/jobs") {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      return json(await getJobs(env, parseJobsQuery(url.searchParams)));
+    }
+    if (path === "/dashboard/api/contacts") {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      return json({ rows: await getContacts(env) });
+    }
+    if (path === "/dashboard/api/incidents") {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      return json(await getIncidents(env));
+    }
+    if (path === "/dashboard/api/outreach") {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      return json(
+        await getOutreach(
+          env,
+          url.searchParams.get("status"),
+          clampLimit(url.searchParams.get("limit")),
+          clampOffset(url.searchParams.get("offset")),
+        ),
+      );
+    }
+    if (path === "/dashboard/api/settings") {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      return json(await getSettings(env));
+    }
+    if (
+      path === "/dashboard/api/settings/locations" &&
+      request.method === "PUT"
+    ) {
+      return json(await replaceTargetLocations(request, env, actor));
+    }
+    return json({ error: "not found" }, 404);
+  } catch (error) {
+    if (error instanceof CatalogMutationError) {
+      return json({ error: error.message }, error.status);
+    }
+    console.error(
+      JSON.stringify({
+        event: "dashboard_api_error",
+        path,
+        method: request.method,
+      }),
+    );
+    return json({ error: "internal error" }, 500);
+  }
+}

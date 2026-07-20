@@ -1,0 +1,47 @@
+# Job Radar project context
+
+Job Radar is a Cloudflare Worker + D1 application for discovering senior
+recruiting leadership vacancies and alerting through Telegram.
+
+## Guardrails
+
+- Never commit secrets, provider exports, or person-specific email datasets.
+- Never publish real contact names or recruiting-leader research in the public
+  template; those belong only in a user's private deployment.
+- Preserve the reliable alert outbox and observation ledger.
+- Treat matching, notifications, authentication, migrations, and outreach as
+  release-critical.
+- Keep outreach disabled by default and preserve human approval before send.
+- Dashboard mutations must remain Access-authenticated, same-origin,
+  CSRF-protected, validated, parameterized, and audited.
+- Seed synchronization must not overwrite dashboard-managed catalog rows.
+- Template target locations seed London only. Additional locations belong in
+  dashboard Settings, not hardcoded personal defaults.
+
+## Validation
+
+Run:
+
+```bash
+npm run check
+npm run deploy:dry-run
+```
+
+Apply migrations and verify `/health` after deployment. Authentication and
+notification changes also require runtime canaries.
+
+## Recently completed
+
+- 2026-07-20: Removed real contact names/titles from the public template,
+  replaced Lee-specific demo/runtime identifiers, documented optional secret
+  names, and added `.DS_Store` hygiene.
+- 2026-07-20: Added the dashboard favicon using the existing radar mark and
+  fixed padding on the latest scheduled-run detail row.
+- 2026-07-20: Added dashboard-editable target locations and latest
+  scheduled-run findings. The reusable template seeds London only while still
+  offering built-in London, New York City, remote-US, and custom target
+  profiles through Settings.
+- 2026-07-20: Created the privacy-sanitized reusable starter. Kept employer
+  feeds, removed real contacts, person-specific email addresses, and deployment
+  identifiers, and documented setup, authentication, and provider-neutral
+  contact enrichment.

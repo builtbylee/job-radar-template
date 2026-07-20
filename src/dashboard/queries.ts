@@ -1,0 +1,770 @@
+// Read-side D1 queries for the dashboard. Every query is parameterized; every
+// caller-supplied filter/sort value is validated against an allowlist before it
+// reaches SQL. No query mutates state.
+
+import {
+  CATALOG_VERSION,
+  WATCHLIST_VERSION,
+  PENDING_COMPANIES,
+} from "../companies";
+import type { DashboardEnv, CoverageStatus } from "./types";
+import { isVerifiedStatus } from "./types";
+import {
+  getTargetLocations,
+  type TargetLocation,
+} from "../location-preferences";
+
+const RECENT_WINDOW_MS = 7 * 24 * 60 * 60_000;
+export const DEFAULT_LIMIT = 50;
+export const MAX_LIMIT = 200;
+
+export function clampLimit(raw: string | null): number {
+  const n = Number.parseInt(raw ?? "", 10);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_LIMIT;
+  return Math.min(n, MAX_LIMIT);
+}
+
+export function clampOffset(raw: string | null): number {
+  const n = Number.parseInt(raw ?? "", 10);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return n;
+}
+
+function first<T>(row: Record<string, unknown> | null, key: string): T | null {
+  if (!row) return null;
+  return (row[key] as T) ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Overview
+// ---------------------------------------------------------------------------
+
+export interface OverviewData {
+  catalogVersion: string;
+  watchlistVersion: string;
+  generatedAt: number;
+  lastSuccessfulRunAt: number | null;
+  latestRun: {
+    startedAt: number;
+    completedAt: number | null;
+    status: string;
+    companiesChecked: number;
+    watchlistPagesChecked: number;
+    jobsObserved: number;
+    titleMatches: number;
+    locationMatches: number;
+    alertsQueued: number;
+    alertsDelivered: number;
+    failures: number;
+    durationMs: number | null;
+  } | null;
+  activeFeeds: number;
+  watchlistEmployers: number;
+  permanentlyPending: number;
+  dueEmployers: number;
+  failingFeeds: number;
+  failingWatchlistPages: number;
+  openCoverageIncidents: number;
+  pendingAlerts: number;
+  deadLetterAlerts: number;
+  observationsRecent: number;
+  relevantJobsRecent: number;
+  contacts: {
+    verified: number;
+    unverified: number;
+    missingEmail: number;
+    missingLeader: number;
+  };
+}
+
+export async function getOverview(env: DashboardEnv): Promise<OverviewData> {
+  const now = Date.now();
+  const recentSince = now - RECENT_WINDOW_MS;
+  const db = env.DB;
+  const [
+    lastSuccess,
+    active,
+    watchActive,
+    due,
+    failing,
+    watchFailing,
+    coverage,
+    pending,
+    dead,
+    obsRecent,
+    relevantRecent,
+    contactRow,
+    latestRun,
+  ] = await Promise.all([
+    db.prepare("SELECT MAX(last_success_at) AS v FROM companies WHERE enabled = 1").first(),
+    db.prepare("SELECT COUNT(*) AS v FROM companies WHERE enabled = 1").first(),
+    db.prepare("SELECT COUNT(*) AS v FROM watchlist_pages WHERE enabled = 1").first(),
+    db
+      .prepare("SELECT COUNT(*) AS v FROM companies WHERE enabled = 1 AND next_check_at <= ?")
+      .bind(now)
+      .first(),
+    db.prepare("SELECT COUNT(*) AS v FROM companies WHERE enabled = 1 AND consecutive_failures > 0").first(),
+    db.prepare("SELECT COUNT(*) AS v FROM watchlist_pages WHERE enabled = 1 AND consecutive_failures > 0").first(),
+    db.prepare("SELECT COUNT(*) AS v FROM coverage_incidents WHERE status = 'open'").first(),
+    db.prepare("SELECT COUNT(*) AS v FROM alert_outbox WHERE status IN ('pending','processing')").first(),
+    db.prepare("SELECT COUNT(*) AS v FROM alert_outbox WHERE status = 'dead_letter'").first(),
+    db
+      .prepare("SELECT COUNT(*) AS v FROM job_observations WHERE last_observed_at >= ?")
+      .bind(recentSince)
+      .first(),
+    db
+      .prepare(
+        "SELECT COUNT(*) AS v FROM job_observations WHERE last_observed_at >= ? AND decision IN ('alert_queued','alerted')",
+      )
+      .bind(recentSince)
+      .first(),
+    db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN contact_email_status IN ('valid','user_verified') THEN 1 ELSE 0 END) AS verified,
+           SUM(CASE WHEN contact_email IS NOT NULL AND contact_email_status = 'unverified' THEN 1 ELSE 0 END) AS unverified,
+           SUM(CASE WHEN contact_name IS NOT NULL AND contact_email IS NULL THEN 1 ELSE 0 END) AS missing_email,
+           SUM(CASE WHEN contact_name IS NULL THEN 1 ELSE 0 END) AS missing_leader
+         FROM (
+           SELECT contact_name, contact_email, contact_email_status
+           FROM companies WHERE enabled = 1 AND archived_at IS NULL
+           UNION ALL
+           SELECT contact_name, contact_email, contact_email_status
+           FROM watchlist_pages WHERE enabled = 1 AND archived_at IS NULL
+         )`,
+      )
+      .first(),
+    db
+      .prepare(
+        `SELECT started_at, completed_at, status, companies_checked,
+                watchlist_pages_checked, jobs_observed, title_matches,
+                location_matches, alerts_queued, alerts_delivered,
+                company_failures, duration_ms
+         FROM scheduled_runs
+         ORDER BY started_at DESC
+         LIMIT 1`,
+      )
+      .first(),
+  ]);
+
+  return {
+    catalogVersion: CATALOG_VERSION,
+    watchlistVersion: WATCHLIST_VERSION,
+    generatedAt: now,
+    lastSuccessfulRunAt: first<number>(lastSuccess, "v"),
+    latestRun: latestRun
+      ? {
+          startedAt: Number(latestRun.started_at),
+          completedAt:
+            latestRun.completed_at === null
+              ? null
+              : Number(latestRun.completed_at),
+          status: String(latestRun.status),
+          companiesChecked: Number(latestRun.companies_checked) || 0,
+          watchlistPagesChecked:
+            Number(latestRun.watchlist_pages_checked) || 0,
+          jobsObserved: Number(latestRun.jobs_observed) || 0,
+          titleMatches: Number(latestRun.title_matches) || 0,
+          locationMatches: Number(latestRun.location_matches) || 0,
+          alertsQueued: Number(latestRun.alerts_queued) || 0,
+          alertsDelivered: Number(latestRun.alerts_delivered) || 0,
+          failures: Number(latestRun.company_failures) || 0,
+          durationMs:
+            latestRun.duration_ms === null
+              ? null
+              : Number(latestRun.duration_ms),
+        }
+      : null,
+    activeFeeds: first<number>(active, "v") ?? 0,
+    watchlistEmployers: first<number>(watchActive, "v") ?? 0,
+    permanentlyPending: PENDING_COMPANIES.length,
+    dueEmployers: first<number>(due, "v") ?? 0,
+    failingFeeds: first<number>(failing, "v") ?? 0,
+    failingWatchlistPages: first<number>(watchFailing, "v") ?? 0,
+    openCoverageIncidents: first<number>(coverage, "v") ?? 0,
+    pendingAlerts: first<number>(pending, "v") ?? 0,
+    deadLetterAlerts: first<number>(dead, "v") ?? 0,
+    observationsRecent: first<number>(obsRecent, "v") ?? 0,
+    relevantJobsRecent: first<number>(relevantRecent, "v") ?? 0,
+    contacts: {
+      verified: first<number>(contactRow, "verified") ?? 0,
+      unverified: first<number>(contactRow, "unverified") ?? 0,
+      missingEmail: first<number>(contactRow, "missing_email") ?? 0,
+      missingLeader: first<number>(contactRow, "missing_leader") ?? 0,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Companies
+// ---------------------------------------------------------------------------
+
+export interface CompanyListRow {
+  key: string;
+  name: string;
+  displayName: string;
+  kind: "feed" | "watchlist";
+  provider: string | null;
+  identifier: string | null;
+  url: string | null;
+  enabled: boolean;
+  lastSuccessAt: number | null;
+  nextCheckAt: number | null;
+  consecutiveFailures: number;
+  coverageStatus: CoverageStatus;
+  jobsObserved: number;
+  relevantJobs: number;
+  contactName: string | null;
+  contactTitle: string | null;
+  contactEmail: string | null;
+  contactEmailStatus: string | null;
+  contactSource: "d1";
+  isExecutiveFallback: boolean;
+  archivedAt: number | null;
+  revision: number;
+  careersUrl: string | null;
+}
+
+function coverageStatus(consecutiveFailures: number, openIncident: boolean): CoverageStatus {
+  if (openIncident) return "warning";
+  if (consecutiveFailures > 0) return "failing";
+  return "healthy";
+}
+
+function isExecFallback(title: string | null): boolean {
+  return (title ?? "").toLowerCase().includes("executive fallback");
+}
+
+export async function getCompanies(env: DashboardEnv): Promise<CompanyListRow[]> {
+  const db = env.DB;
+  const [feeds, watch, obsCounts, openIncidents] = await Promise.all([
+    db
+      .prepare(
+        `SELECT name, display_name, provider, identifier, careers_url, enabled,
+                last_success_at, next_check_at, consecutive_failures,
+                contact_name, contact_title, contact_email, contact_email_status,
+                archived_at, revision
+         FROM companies`,
+      )
+      .all(),
+    db
+      .prepare(
+        `SELECT name, display_name, url, enabled, next_check_at, last_checked_at,
+                consecutive_failures, contact_name, contact_title, contact_email,
+                contact_email_status, archived_at, revision
+         FROM watchlist_pages`,
+      )
+      .all(),
+    db
+      .prepare(
+        `SELECT company,
+                COUNT(*) AS observed,
+                SUM(CASE WHEN decision IN ('alert_queued','alerted') THEN 1 ELSE 0 END) AS relevant
+         FROM job_observations GROUP BY company`,
+      )
+      .all(),
+    db
+      .prepare("SELECT source_type, source_name FROM coverage_incidents WHERE status = 'open'")
+      .all(),
+  ]);
+
+  const obs = new Map<string, { observed: number; relevant: number }>();
+  for (const r of obsCounts.results as Record<string, unknown>[]) {
+    obs.set(String(r.company), {
+      observed: Number(r.observed) || 0,
+      relevant: Number(r.relevant) || 0,
+    });
+  }
+  const openFeed = new Set<string>();
+  const openWatch = new Set<string>();
+  for (const r of openIncidents.results as Record<string, unknown>[]) {
+    (r.source_type === "watchlist" ? openWatch : openFeed).add(String(r.source_name));
+  }
+
+  const rows: CompanyListRow[] = [];
+  for (const r of feeds.results as Record<string, unknown>[]) {
+    const key = String(r.name);
+    const displayName = String(r.display_name ?? r.name);
+    const counts = obs.get(key) ?? { observed: 0, relevant: 0 };
+    const failures = Number(r.consecutive_failures) || 0;
+    rows.push({
+      key,
+      name: displayName,
+      displayName,
+      kind: "feed",
+      provider: (r.provider as string) ?? null,
+      identifier: (r.identifier as string) ?? null,
+      url: null,
+      careersUrl: (r.careers_url as string) ?? null,
+      enabled: Number(r.enabled) === 1,
+      lastSuccessAt: (r.last_success_at as number) ?? null,
+      nextCheckAt: (r.next_check_at as number) ?? null,
+      consecutiveFailures: failures,
+      coverageStatus: coverageStatus(failures, openFeed.has(key)),
+      jobsObserved: counts.observed,
+      relevantJobs: counts.relevant,
+      contactName: (r.contact_name as string) ?? null,
+      contactTitle: (r.contact_title as string) ?? null,
+      contactEmail: (r.contact_email as string) ?? null,
+      contactEmailStatus: (r.contact_email_status as string) ?? null,
+      contactSource: "d1",
+      isExecutiveFallback: isExecFallback((r.contact_title as string) ?? null),
+      archivedAt: (r.archived_at as number) ?? null,
+      revision: Number(r.revision) || 1,
+    });
+  }
+
+  for (const r of watch.results as Record<string, unknown>[]) {
+    const key = String(r.name);
+    const displayName = String(r.display_name ?? r.name);
+    const counts = obs.get(key) ?? { observed: 0, relevant: 0 };
+    const failures = Number(r.consecutive_failures) || 0;
+    rows.push({
+      key,
+      name: displayName,
+      displayName,
+      kind: "watchlist",
+      provider: null,
+      identifier: null,
+      url: (r.url as string) ?? null,
+      careersUrl: null,
+      enabled: Number(r.enabled) === 1,
+      lastSuccessAt: (r.last_checked_at as number) ?? null,
+      nextCheckAt: (r.next_check_at as number) ?? null,
+      consecutiveFailures: failures,
+      coverageStatus: coverageStatus(failures, openWatch.has(key)),
+      jobsObserved: counts.observed,
+      relevantJobs: counts.relevant,
+      contactName: (r.contact_name as string) ?? null,
+      contactTitle: (r.contact_title as string) ?? null,
+      contactEmail: (r.contact_email as string) ?? null,
+      contactEmailStatus: (r.contact_email_status as string) ?? null,
+      contactSource: "d1",
+      isExecutiveFallback: isExecFallback((r.contact_title as string) ?? null),
+      archivedAt: (r.archived_at as number) ?? null,
+      revision: Number(r.revision) || 1,
+    });
+  }
+
+  rows.sort((a, b) => a.displayName.localeCompare(b.displayName));
+  return rows;
+}
+
+// ---------------------------------------------------------------------------
+// Company detail
+// ---------------------------------------------------------------------------
+
+export interface CompanyDetail {
+  base: CompanyListRow | null;
+  recentJobs: JobRow[];
+  coverageIncidents: Record<string, unknown>[];
+  outreachCases: Record<string, unknown>[];
+  verificationEvidence: Record<string, unknown>[];
+  secondaryContacts: Record<string, unknown>[];
+  auditLog: Record<string, unknown>[];
+}
+
+export async function getCompanyDetail(
+  env: DashboardEnv,
+  name: string,
+): Promise<CompanyDetail> {
+  const db = env.DB;
+  const all = await getCompanies(env);
+  const base = all.find((c) => c.key === name) ?? null;
+
+  const [
+    jobs,
+    incidents,
+    outreach,
+    contactVer,
+    hunterVer,
+    secondaryContacts,
+    auditLog,
+  ] = await Promise.all([
+    db
+      .prepare(
+        `SELECT company, job_id, title, location, url, decision, reason,
+                first_observed_at, last_observed_at, alerted_at
+         FROM job_observations WHERE company = ? ORDER BY last_observed_at DESC LIMIT 100`,
+      )
+      .bind(name)
+      .all(),
+    db
+      .prepare(
+        `SELECT source_type, status, reason, baseline_count, observed_count,
+                consecutive_count, first_detected_at, last_detected_at, resolved_at
+         FROM coverage_incidents WHERE source_name = ? ORDER BY last_detected_at DESC`,
+      )
+      .bind(name)
+      .all(),
+    db
+      .prepare(
+        `SELECT id, job_title, job_url, job_location, status, contact_name, contact_title,
+                contact_email, contact_email_status, sent_at, rejected_at, last_error, updated_at
+         FROM outreach_cases WHERE company = ? ORDER BY updated_at DESC LIMIT 50`,
+      )
+      .bind(name)
+      .all(),
+    db
+      .prepare(
+        `SELECT 'wiza' AS provider, status, candidate_classification, verified_email, verified_at
+         FROM contact_verifications WHERE company = ?`,
+      )
+      .bind(name)
+      .all(),
+    db
+      .prepare(
+        `SELECT 'hunter' AS provider, status, hunter_score, checked_at
+         FROM hunter_email_verifications WHERE company = ?`,
+      )
+      .bind(name)
+      .all(),
+    db
+      .prepare(
+        `SELECT id, contact_name, contact_title, contact_email,
+                contact_email_status, revision, updated_at
+         FROM secondary_contacts
+         WHERE source_name = ? AND archived_at IS NULL
+         ORDER BY id`,
+      )
+      .bind(name)
+      .all(),
+    db
+      .prepare(
+        `SELECT actor, action, before_json, after_json, created_at
+         FROM catalog_audit_log
+         WHERE entity_key = ?
+         ORDER BY created_at DESC LIMIT 25`,
+      )
+      .bind(name)
+      .all(),
+  ]);
+
+  return {
+    base,
+    recentJobs: (jobs.results as Record<string, unknown>[]).map(toJobRow),
+    coverageIncidents: incidents.results as Record<string, unknown>[],
+    outreachCases: outreach.results as Record<string, unknown>[],
+    verificationEvidence: [
+      ...(contactVer.results as Record<string, unknown>[]),
+      ...(hunterVer.results as Record<string, unknown>[]),
+    ],
+    secondaryContacts: secondaryContacts.results as Record<string, unknown>[],
+    auditLog: auditLog.results as Record<string, unknown>[],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Jobs (server-paginated)
+// ---------------------------------------------------------------------------
+
+export interface JobRow {
+  company: string;
+  jobId: string;
+  title: string;
+  location: string | null;
+  url: string;
+  decision: string;
+  reason: string | null;
+  firstObservedAt: number;
+  lastObservedAt: number;
+  alertedAt: number | null;
+}
+
+function toJobRow(r: Record<string, unknown>): JobRow {
+  return {
+    company: String(r.company),
+    jobId: String(r.job_id),
+    title: String(r.title),
+    location: (r.location as string) ?? null,
+    url: String(r.url),
+    decision: String(r.decision),
+    reason: (r.reason as string) ?? null,
+    firstObservedAt: Number(r.first_observed_at),
+    lastObservedAt: Number(r.last_observed_at),
+    alertedAt: (r.alerted_at as number) ?? null,
+  };
+}
+
+const JOB_DECISIONS = new Set([
+  "title_excluded",
+  "location_excluded",
+  "baseline_suppressed",
+  "alert_queued",
+  "alerted",
+]);
+
+export interface JobsQuery {
+  decision: string | null;
+  company: string | null;
+  from: number | null;
+  to: number | null;
+  limit: number;
+  offset: number;
+}
+
+export function parseJobsQuery(params: URLSearchParams): JobsQuery {
+  const decisionRaw = params.get("decision");
+  const decision = decisionRaw && JOB_DECISIONS.has(decisionRaw) ? decisionRaw : null;
+  const fromRaw = Number.parseInt(params.get("from") ?? "", 10);
+  const toRaw = Number.parseInt(params.get("to") ?? "", 10);
+  return {
+    decision,
+    company: params.get("company"),
+    from: Number.isFinite(fromRaw) ? fromRaw : null,
+    to: Number.isFinite(toRaw) ? toRaw : null,
+    limit: clampLimit(params.get("limit")),
+    offset: clampOffset(params.get("offset")),
+  };
+}
+
+export async function getJobs(
+  env: DashboardEnv,
+  q: JobsQuery,
+): Promise<{ rows: JobRow[]; total: number }> {
+  const where: string[] = [];
+  const binds: unknown[] = [];
+  if (q.decision) {
+    where.push("decision = ?");
+    binds.push(q.decision);
+  }
+  if (q.company) {
+    where.push("company = ?");
+    binds.push(q.company);
+  }
+  if (q.from !== null) {
+    where.push("last_observed_at >= ?");
+    binds.push(q.from);
+  }
+  if (q.to !== null) {
+    where.push("last_observed_at <= ?");
+    binds.push(q.to);
+  }
+  const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  const [rows, count] = await Promise.all([
+    env.DB.prepare(
+      `SELECT COALESCE(c.display_name, o.company) AS company,
+              o.job_id, o.title, o.location, o.url, o.decision, o.reason,
+              o.first_observed_at, o.last_observed_at, o.alerted_at
+       FROM job_observations AS o
+       LEFT JOIN companies AS c ON c.name = o.company
+       ${clause}
+       ORDER BY o.last_observed_at DESC LIMIT ? OFFSET ?`,
+    )
+      .bind(...binds, q.limit, q.offset)
+      .all(),
+    env.DB.prepare(`SELECT COUNT(*) AS v FROM job_observations ${clause}`)
+      .bind(...binds)
+      .first(),
+  ]);
+  return {
+    rows: (rows.results as Record<string, unknown>[]).map(toJobRow),
+    total: first<number>(count, "v") ?? 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Contacts
+// ---------------------------------------------------------------------------
+
+export interface ContactRow {
+  key: string;
+  company: string;
+  kind: "feed" | "watchlist";
+  contactName: string | null;
+  contactTitle: string | null;
+  contactEmail: string | null;
+  contactEmailStatus: string | null;
+  isExecutiveFallback: boolean;
+  outreachEligible: boolean;
+  contactSource: "d1";
+}
+
+export async function getContacts(
+  env: DashboardEnv,
+): Promise<ContactRow[]> {
+  const companies = await getCompanies(env);
+  const outreachEnabled = env.OUTREACH_ENABLED === "true";
+  return companies.map((c) => ({
+    key: c.key,
+    company: c.displayName,
+    kind: c.kind,
+    contactName: c.contactName,
+    contactTitle: c.contactTitle,
+    contactEmail: c.contactEmail,
+    contactEmailStatus: c.contactEmailStatus,
+    isExecutiveFallback: c.isExecutiveFallback,
+    outreachEligible: outreachEnabled && isVerifiedStatus(c.contactEmailStatus),
+    contactSource: c.contactSource,
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Incidents / reliability
+// ---------------------------------------------------------------------------
+
+export interface IncidentsData {
+  coverageIncidents: Record<string, unknown>[];
+  deadLetters: Record<string, unknown>[];
+  feedFailuresByProvider: { provider: string; count: number; companies: string[] }[];
+  watchlistFailures: { name: string; consecutiveFailures: number; lastError: string | null }[];
+}
+
+export async function getIncidents(env: DashboardEnv): Promise<IncidentsData> {
+  const db = env.DB;
+  const [incidents, dead, failing, watchFailing] = await Promise.all([
+    db
+      .prepare(
+        `SELECT source_type, source_name, status, reason, baseline_count, observed_count,
+                consecutive_count, first_detected_at, last_detected_at, resolved_at
+         FROM coverage_incidents ORDER BY status ASC, last_detected_at DESC LIMIT 200`,
+      )
+      .all(),
+    db
+      .prepare(
+        `SELECT company, job_id, title, url, attempts, last_error, updated_at
+         FROM alert_outbox WHERE status = 'dead_letter' ORDER BY updated_at DESC LIMIT 200`,
+      )
+      .all(),
+    db
+      .prepare(
+        `SELECT name, provider, consecutive_failures, last_error
+         FROM companies WHERE enabled = 1 AND consecutive_failures > 0
+         ORDER BY provider, name`,
+      )
+      .all(),
+    db
+      .prepare(
+        `SELECT name, consecutive_failures, last_error
+         FROM watchlist_pages WHERE enabled = 1 AND consecutive_failures > 0
+         ORDER BY name`,
+      )
+      .all(),
+  ]);
+
+  const byProvider = new Map<string, { count: number; companies: string[] }>();
+  for (const r of failing.results as Record<string, unknown>[]) {
+    const provider = String(r.provider);
+    const entry = byProvider.get(provider) ?? { count: 0, companies: [] };
+    entry.count += 1;
+    entry.companies.push(String(r.name));
+    byProvider.set(provider, entry);
+  }
+
+  return {
+    coverageIncidents: incidents.results as Record<string, unknown>[],
+    deadLetters: dead.results as Record<string, unknown>[],
+    feedFailuresByProvider: [...byProvider.entries()].map(([provider, v]) => ({
+      provider,
+      count: v.count,
+      companies: v.companies,
+    })),
+    watchlistFailures: (watchFailing.results as Record<string, unknown>[]).map((r) => ({
+      name: String(r.name),
+      consecutiveFailures: Number(r.consecutive_failures) || 0,
+      lastError: (r.last_error as string) ?? null,
+    })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Outreach (read-only mirror)
+// ---------------------------------------------------------------------------
+
+const OUTREACH_STATUSES = new Set([
+  "research_queued",
+  "reveal_pending",
+  "list_pending",
+  "draft_ready",
+  "awaiting_approval",
+  "sending",
+  "sent",
+  "rejected",
+  "failed",
+  "send_failed",
+]);
+
+export async function getOutreach(
+  env: DashboardEnv,
+  statusFilter: string | null,
+  limit: number,
+  offset: number,
+): Promise<{ rows: Record<string, unknown>[]; total: number; enabled: boolean }> {
+  const status = statusFilter && OUTREACH_STATUSES.has(statusFilter) ? statusFilter : null;
+  const clause = status ? "WHERE status = ?" : "";
+  const binds = status ? [status] : [];
+  const [rows, count] = await Promise.all([
+    env.DB.prepare(
+      `SELECT id, company, job_title, job_url, job_location, status,
+              contact_name, contact_title, contact_email_status,
+              sent_at, rejected_at, last_error, updated_at
+       FROM outreach_cases ${clause} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
+    )
+      .bind(...binds, limit, offset)
+      .all(),
+    env.DB.prepare(`SELECT COUNT(*) AS v FROM outreach_cases ${clause}`)
+      .bind(...binds)
+      .first(),
+  ]);
+  return {
+    rows: rows.results as Record<string, unknown>[],
+    total: first<number>(count, "v") ?? 0,
+    enabled: env.OUTREACH_ENABLED === "true",
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Settings (non-secret; secrets shown as presence only)
+// ---------------------------------------------------------------------------
+
+export interface SettingsData {
+  catalogVersion: string;
+  watchlistVersion: string;
+  vars: Record<string, string | null>;
+  outreachEnabled: boolean;
+  secrets: { name: string; configured: boolean }[];
+  featureFlags: { key: string; value: string }[];
+  targetLocations: TargetLocation[];
+}
+
+export async function getSettings(env: DashboardEnv): Promise<SettingsData> {
+  const [flags, targetLocations] = await Promise.all([
+    env.DB.prepare(
+      `SELECT key, value FROM settings WHERE key LIKE '%enabled%' ORDER BY key`,
+    ).all(),
+    getTargetLocations(env),
+  ]);
+
+  const secretPresent = (v: string | undefined): boolean =>
+    typeof v === "string" && v.length > 0;
+
+  return {
+    catalogVersion: CATALOG_VERSION,
+    watchlistVersion: WATCHLIST_VERSION,
+    vars: {
+      CHECK_INTERVAL_MINUTES: env.CHECK_INTERVAL_MINUTES ?? null,
+      MAX_COMPANIES_PER_INVOCATION: env.MAX_COMPANIES_PER_INVOCATION ?? null,
+      FAILURE_RETRY_MINUTES: env.FAILURE_RETRY_MINUTES ?? null,
+      PUBLIC_BASE_URL: env.PUBLIC_BASE_URL ?? null,
+      GMAIL_SENDER_EMAIL: env.GMAIL_SENDER_EMAIL ?? null,
+    },
+    outreachEnabled: env.OUTREACH_ENABLED === "true",
+    secrets: [
+      { name: "TELEGRAM_BOT_TOKEN", configured: secretPresent(env.TELEGRAM_BOT_TOKEN) },
+      { name: "TELEGRAM_CHAT_ID", configured: secretPresent(env.TELEGRAM_CHAT_ID) },
+      { name: "WIZA_API_KEY", configured: secretPresent(env.WIZA_API_KEY) },
+      { name: "LUSHA_API_KEY", configured: secretPresent(env.LUSHA_API_KEY) },
+      { name: "HUNTER_API_KEY", configured: secretPresent(env.HUNTER_API_KEY) },
+      { name: "BETTERCONTACT_API_KEY", configured: secretPresent(env.BETTERCONTACT_API_KEY) },
+      { name: "FULLENRICH_API_KEY", configured: secretPresent(env.FULLENRICH_API_KEY) },
+      { name: "GOOGLE_GMAIL_CLIENT_ID", configured: secretPresent(env.GOOGLE_GMAIL_CLIENT_ID) },
+      { name: "GOOGLE_GMAIL_CLIENT_SECRET", configured: secretPresent(env.GOOGLE_GMAIL_CLIENT_SECRET) },
+      { name: "GOOGLE_GMAIL_REFRESH_TOKEN", configured: secretPresent(env.GOOGLE_GMAIL_REFRESH_TOKEN) },
+    ],
+    featureFlags: (flags.results as Record<string, unknown>[]).map((r) => ({
+      key: String(r.key),
+      value: String(r.value),
+    })),
+    targetLocations,
+  };
+}

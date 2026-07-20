@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.env*
+*.local
+node_modules/
+.wrangler/
+dist/
+coverage/
+worker-configuration.d.ts

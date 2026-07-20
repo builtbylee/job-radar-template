@@ -1,0 +1,45 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "job-radar-template",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-20",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "job-radar",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "vars": {
+    "CHECK_INTERVAL_MINUTES": "60",
+    "MAX_COMPANIES_PER_INVOCATION": "4",
+    "CLAIM_TIMEOUT_MINUTES": "15",
+    "FAILURE_RETRY_MINUTES": "60",
+    "OUTREACH_ENABLED": "false",
+    "BULK_WIZA_MAX_PER_INVOCATION": "2",
+    "HUNTER_MAX_PER_INVOCATION": "20",
+    "ENRICHMENT_BENCHMARK_MAX_PER_INVOCATION": "10",
+    "PUBLIC_BASE_URL": "",
+    "GMAIL_SENDER_EMAIL": "",
+    "DASHBOARD_ALLOWED_EMAIL": "",
+    "CF_ACCESS_TEAM_DOMAIN": "",
+    "CF_ACCESS_AUD": ""
+  }
+}
