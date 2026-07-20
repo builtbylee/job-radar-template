@@ -131,6 +131,8 @@ describe("settings never renders secret values", () => {
     const html = renderSettings(data);
     expect(html).toContain("configured");
     expect(html).toContain("not configured");
+    expect(html).toContain('class="config-key"');
+    expect(html).toContain("PUBLIC_<wbr>BASE_<wbr>URL");
     // Structurally, render only receives booleans for secrets — assert the
     // page never contains a token-like secret string.
     expect(html).not.toMatch(/[A-Za-z0-9_-]{30,}/);

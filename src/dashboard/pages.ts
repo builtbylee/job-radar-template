@@ -836,7 +836,7 @@ export function renderOutreach(data: {
 
 export function renderSettings(data: SettingsData): string {
   const varsRows = Object.entries(data.vars)
-    .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v === null ? '<span class="muted">—</span>' : esc(v)}</dd>`)
+    .map(([k, v]) => `<dt class="config-key">${esc(k).replaceAll("_", "_<wbr>")}</dt><dd>${v === null ? '<span class="muted">—</span>' : esc(v)}</dd>`)
     .join("");
 
   const config = `

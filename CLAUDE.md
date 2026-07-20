@@ -32,6 +32,12 @@ notification changes also require runtime canaries.
 
 ## Recently completed
 
+- 2026-07-20: Made each new match produce one complete initial Telegram alert.
+  Verified contacts include the email and pre-created draft review link;
+  contacts without a send-safe email remain contact-only; roles without a
+  contact remain job-only. External enrichment stays outside alert delivery.
+- 2026-07-20: Made long Settings configuration keys wrap only at underscores
+  instead of splitting mid-word, without changing the visual system.
 - 2026-07-20: Clarified Overview dashboard metrics by separating rolling
   hourly coverage from the latest one-minute cron slice. The dashboard now
   shows checked feeds in the target window, due and overdue counts, current

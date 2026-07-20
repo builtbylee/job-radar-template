@@ -40,8 +40,9 @@ import {
   outreachHealth,
   processBulkContactVerifications,
   processDueOutreach,
-  queueOutreach,
+  prepareAlertOutreach,
   synchronizeContactVerificationQueue,
+  type PreparedAlertOutreach,
   type OutreachEnv,
 } from "./outreach";
 import {
@@ -314,7 +315,11 @@ async function sendTelegram(
   await response.body?.cancel();
 }
 
-function formatAlert(company: CompanyDefinition, job: Job): string {
+export function formatAlert(
+  company: CompanyDefinition,
+  job: Job,
+  outreach: PreparedAlertOutreach | null = null,
+): string {
   const companyLabel = company.displayName ?? company.name;
   const lines = [
     `🔔 <b>New role at ${escapeHtml(companyLabel)}</b>`,
@@ -322,11 +327,21 @@ function formatAlert(company: CompanyDefinition, job: Job): string {
     ...(job.location ? [`📍 ${escapeHtml(job.location)}`] : []),
     escapeHtml(job.url),
   ];
-  if (company.contactName && company.contactTitle) {
+  if (outreach) {
     lines.push(
       "",
-      `👤 Known contact: <b>${escapeHtml(company.contactName)}</b> — ${escapeHtml(company.contactTitle)}`,
+      `👤 Known contact: <b>${escapeHtml(outreach.contactName)}</b> — ${escapeHtml(outreach.contactTitle)}`,
     );
+    if (outreach.contactEmail) {
+      lines.push(`📧 Verified work email: ${escapeHtml(outreach.contactEmail)}`);
+    }
+    if (outreach.reviewUrl) {
+      lines.push(
+        "",
+        "✉️ <b>Outreach draft ready for review</b>",
+        `<a href="${escapeHtml(outreach.reviewUrl)}">Review, approve or reject draft</a>`,
+      );
+    }
   }
   return lines.join("\n");
 }
@@ -1051,7 +1066,23 @@ async function deliverAlertOutbox(
     };
 
     try {
-      await sendTelegram(env, formatAlert(company, job));
+      let outreach: PreparedAlertOutreach | null = null;
+      try {
+        outreach = await prepareAlertOutreach(env, company, job, now);
+      } catch (error) {
+        log("error", "alert_outreach_preparation_failed", {
+          company: company.name,
+          title: job.title,
+          error: errorMessage(error),
+        });
+        if (company.contactName && company.contactTitle) {
+          outreach = {
+            contactName: company.contactName,
+            contactTitle: company.contactTitle,
+          };
+        }
+      }
+      await sendTelegram(env, formatAlert(company, job, outreach));
       await env.DB.batch([
         env.DB.prepare(
           `INSERT OR IGNORE INTO seen_jobs
@@ -1078,15 +1109,6 @@ async function deliverAlertOutbox(
         ).bind(now, now, company.name, job.id),
       ]);
       delivered += 1;
-      try {
-        await queueOutreach(env, company, job, now);
-      } catch (error) {
-        log("error", "outreach_queue_failed", {
-          company: company.name,
-          title: job.title,
-          error: errorMessage(error),
-        });
-      }
       log("info", "alert_delivered", {
         company: company.name,
         title: job.title,

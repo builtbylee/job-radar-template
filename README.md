@@ -16,6 +16,8 @@ This starter includes:
 - an authenticated dashboard for companies, contacts, jobs, reliability, and
   outreach, plus latest-run findings
 - optional, approval-gated Gmail outreach and contact enrichment integrations
+- one-message alert composition that degrades cleanly from draft-ready contact,
+  to contact-only, to job-only
 
 The employer catalog and feed configuration are supplied as starter data.
 Real contact names, person-specific email addresses, credentials, account IDs,
@@ -111,6 +113,12 @@ Hunter, BetterContact, or FullEnrich. Before enabling outreach:
 
 Never commit credentials or contact-data exports. Use
 `npx wrangler secret put <NAME>` for runtime credentials.
+
+Alert delivery never waits for Wiza, Lusha, Hunter, BetterContact, or
+FullEnrich. If a private catalog already contains a send-safe `valid` or
+`user_verified` email, the Worker prepares the approval-gated draft in D1 and
+includes its review link in the initial Telegram alert. Otherwise it sends the
+contact-only or job-only form immediately.
 
 Optional secret names:
 

@@ -1,6 +1,18 @@
 # Job Radar technical manual
 
-Version 1.3.0 — 20 July 2026
+Version 1.4.0 — 20 July 2026
+
+Each matching role produces one complete initial Telegram alert. A role with
+no contact contains job details only. A role with a contact but no send-safe
+email adds the contact only. When the private deployment has a `valid` or
+`user_verified` email and outreach is enabled, the Worker creates the draft
+and approval link using local D1 work before sending, so the same alert also
+contains the verified address and review link. Contact discovery and external
+enrichment never run in this delivery path.
+
+Settings configuration keys wrap only after underscores, preventing long names
+such as `MAX_COMPANIES_PER_INVOCATION` from splitting mid-word without changing
+the dashboard design system.
 
 The Overview dashboard separates rolling hourly coverage from the latest
 one-minute cron slice. It shows checked feeds in the target window, due and

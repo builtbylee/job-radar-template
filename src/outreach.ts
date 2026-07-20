@@ -24,6 +24,13 @@ export interface OutreachEnv {
 
 export type OutreachNotifier = (html: string) => Promise<void>;
 
+export interface PreparedAlertOutreach {
+  contactName: string;
+  contactTitle: string;
+  contactEmail?: string;
+  reviewUrl?: string;
+}
+
 type OutreachStatus =
   | "research_queued"
   | "reveal_pending"
@@ -1010,7 +1017,7 @@ function knownContactIsUsable(row: OutreachCaseRow): boolean {
 }
 
 export function isVerifiedContactEmailStatus(
-  status: ContactEmailStatus | null,
+  status: ContactEmailStatus | null | undefined,
 ): status is VerifiedContactEmailStatus {
   return status === "valid" || status === "user_verified";
 }
@@ -1136,6 +1143,96 @@ async function createDraft(
       row.company,
     )
     .run();
+}
+
+export async function prepareAlertOutreach(
+  env: OutreachEnv,
+  company: CompanyDefinition,
+  job: Job,
+  now: number,
+): Promise<PreparedAlertOutreach | null> {
+  if (!company.contactName || !company.contactTitle) {
+    return null;
+  }
+  const contact: PreparedAlertOutreach = {
+    contactName: company.contactName,
+    contactTitle: company.contactTitle,
+  };
+  if (
+    !company.contactEmail ||
+    !validEmail(company.contactEmail) ||
+    !isVerifiedContactEmailStatus(company.contactEmailStatus)
+  ) {
+    return contact;
+  }
+  contact.contactEmail = company.contactEmail;
+  if (env.OUTREACH_ENABLED !== "true" || !env.PUBLIC_BASE_URL) {
+    return contact;
+  }
+
+  const token = randomToken();
+  const tokenHash = await sha256(token);
+  const expiresAt = now + APPROVAL_LIFETIME_MS;
+  const draft = buildOutreachDraft({
+    company: company.displayName ?? company.name,
+    jobTitle: job.title,
+    contactName: company.contactName,
+  });
+  const prepared = await env.DB.prepare(
+    `INSERT INTO outreach_cases (
+       company, job_id, job_title, job_url, job_location, status,
+       contact_name, contact_title, contact_email, contact_email_status,
+       next_action_at, draft_subject, draft_text, draft_html,
+       approval_token_hash, approval_expires_at, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, 'awaiting_approval', ?, ?, ?, ?, ?, ?, ?, ?,
+               ?, ?, ?, ?)
+     ON CONFLICT(company, job_id) DO UPDATE SET
+       job_title = excluded.job_title,
+       job_url = excluded.job_url,
+       job_location = excluded.job_location,
+       status = 'awaiting_approval',
+       contact_name = excluded.contact_name,
+       contact_title = excluded.contact_title,
+       contact_email = excluded.contact_email,
+       contact_email_status = excluded.contact_email_status,
+       next_action_at = excluded.next_action_at,
+       draft_subject = excluded.draft_subject,
+       draft_text = excluded.draft_text,
+       draft_html = excluded.draft_html,
+       approval_token_hash = excluded.approval_token_hash,
+       approval_expires_at = excluded.approval_expires_at,
+       last_error = NULL,
+       updated_at = excluded.updated_at
+     WHERE outreach_cases.status NOT IN ('sending', 'sent', 'rejected')
+     RETURNING id`,
+  )
+    .bind(
+      company.name,
+      job.id,
+      job.title,
+      job.url,
+      job.location ?? null,
+      company.contactName,
+      company.contactTitle,
+      company.contactEmail,
+      company.contactEmailStatus,
+      expiresAt,
+      draft.subject,
+      draft.text,
+      draft.html,
+      tokenHash,
+      expiresAt,
+      now,
+      now,
+    )
+    .first<{ id: number }>();
+  if (!prepared) {
+    return contact;
+  }
+  const reviewUrl = new URL("/outreach/review", env.PUBLIC_BASE_URL);
+  reviewUrl.searchParams.set("token", token);
+  contact.reviewUrl = reviewUrl.toString();
+  return contact;
 }
 
 async function pollReveal(

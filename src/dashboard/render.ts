@@ -322,6 +322,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .detail-grid { display: grid; grid-template-columns: minmax(0, 210px) 1fr; gap: 9px 18px; font-size: 13px; }
 .detail-grid dt { color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
 .detail-grid dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.detail-grid dt.config-key { overflow-wrap: normal; word-break: normal; hyphens: none; }
 
 /* ---- Responsive ---- */
 @media (max-width: 1024px) {
