@@ -15,6 +15,8 @@ import {
 } from "../location-preferences";
 
 const RECENT_WINDOW_MS = 7 * 24 * 60 * 60_000;
+const DEFAULT_CHECK_INTERVAL_MINUTES = 60;
+const DEFAULT_MAX_COMPANIES_PER_INVOCATION = 4;
 export const DEFAULT_LIMIT = 50;
 export const MAX_LIMIT = 200;
 
@@ -33,6 +35,11 @@ export function clampOffset(raw: string | null): number {
 function first<T>(row: Record<string, unknown> | null, key: string): T | null {
   if (!row) return null;
   return (row[key] as T) ?? null;
+}
+
+function positiveInteger(raw: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(raw ?? "", 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 // ---------------------------------------------------------------------------
@@ -58,6 +65,20 @@ export interface OverviewData {
     failures: number;
     durationMs: number | null;
   } | null;
+  coverageCycle: {
+    targetWindowMinutes: number;
+    checkedInWindow: number;
+    activeFeeds: number;
+    dueNow: number;
+    behindSchedule: number;
+    maxPerInvocation: number;
+    hourlyCapacity: number;
+    estimatedCycleMinutes: number;
+    nextDue: {
+      name: string;
+      at: number;
+    } | null;
+  };
   activeFeeds: number;
   watchlistEmployers: number;
   permanentlyPending: number;
@@ -80,6 +101,16 @@ export interface OverviewData {
 export async function getOverview(env: DashboardEnv): Promise<OverviewData> {
   const now = Date.now();
   const recentSince = now - RECENT_WINDOW_MS;
+  const targetWindowMinutes = positiveInteger(
+    env.CHECK_INTERVAL_MINUTES,
+    DEFAULT_CHECK_INTERVAL_MINUTES,
+  );
+  const maxPerInvocation = positiveInteger(
+    env.MAX_COMPANIES_PER_INVOCATION,
+    DEFAULT_MAX_COMPANIES_PER_INVOCATION,
+  );
+  const targetWindowSince = now - targetWindowMinutes * 60_000;
+  const behindScheduleCutoff = now - 5 * 60_000;
   const db = env.DB;
   const [
     lastSuccess,
@@ -95,6 +126,9 @@ export async function getOverview(env: DashboardEnv): Promise<OverviewData> {
     relevantRecent,
     contactRow,
     latestRun,
+    checkedInWindow,
+    behindSchedule,
+    nextDue,
   ] = await Promise.all([
     db.prepare("SELECT MAX(last_success_at) AS v FROM companies WHERE enabled = 1").first(),
     db.prepare("SELECT COUNT(*) AS v FROM companies WHERE enabled = 1").first(),
@@ -145,7 +179,40 @@ export async function getOverview(env: DashboardEnv): Promise<OverviewData> {
          LIMIT 1`,
       )
       .first(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS v
+         FROM companies
+         WHERE enabled = 1
+           AND archived_at IS NULL
+           AND last_checked_at >= ?`,
+      )
+      .bind(targetWindowSince)
+      .first(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS v
+         FROM companies
+         WHERE enabled = 1
+           AND archived_at IS NULL
+           AND next_check_at <= ?`,
+      )
+      .bind(behindScheduleCutoff)
+      .first(),
+    db
+      .prepare(
+        `SELECT COALESCE(display_name, name) AS name, next_check_at
+         FROM companies
+         WHERE enabled = 1
+           AND archived_at IS NULL
+         ORDER BY next_check_at ASC
+         LIMIT 1`,
+      )
+      .first(),
   ]);
+
+  const activeFeeds = first<number>(active, "v") ?? 0;
+  const hourlyCapacity = maxPerInvocation * 60;
 
   return {
     catalogVersion: CATALOG_VERSION,
@@ -175,7 +242,24 @@ export async function getOverview(env: DashboardEnv): Promise<OverviewData> {
               : Number(latestRun.duration_ms),
         }
       : null,
-    activeFeeds: first<number>(active, "v") ?? 0,
+    coverageCycle: {
+      targetWindowMinutes,
+      checkedInWindow: first<number>(checkedInWindow, "v") ?? 0,
+      activeFeeds,
+      dueNow: first<number>(due, "v") ?? 0,
+      behindSchedule: first<number>(behindSchedule, "v") ?? 0,
+      maxPerInvocation,
+      hourlyCapacity,
+      estimatedCycleMinutes:
+        activeFeeds === 0 ? 0 : Math.ceil(activeFeeds / maxPerInvocation),
+      nextDue: nextDue
+        ? {
+            name: String(nextDue.name),
+            at: Number(nextDue.next_check_at),
+          }
+        : null,
+    },
+    activeFeeds,
     watchlistEmployers: first<number>(watchActive, "v") ?? 0,
     permanentlyPending: PENDING_COMPANIES.length,
     dueEmployers: first<number>(due, "v") ?? 0,

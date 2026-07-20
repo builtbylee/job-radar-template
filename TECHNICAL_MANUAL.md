@@ -1,6 +1,11 @@
 # Job Radar technical manual
 
-Version 1.2.0 — 20 July 2026
+Version 1.3.0 — 20 July 2026
+
+The Overview dashboard separates rolling hourly coverage from the latest
+one-minute cron slice. It shows checked feeds in the target window, due and
+overdue counts, current batch capacity, estimated full-cycle duration, and the
+next due employer so small per-minute batches are easier to interpret.
 
 The public template keeps employer feed configuration but excludes real contact
 names, titles, email addresses, and Lee-specific deployment identifiers. Forked
@@ -131,3 +136,5 @@ then add verified contacts privately through the dashboard.
 - **1.2.0:** Removed real contact names/titles from the public template,
   replaced Lee-specific test/demo/runtime identifiers with placeholders or
   runtime-derived values, and documented optional secrets and SSRF boundaries.
+- **1.3.0:** Clarified Overview dashboard metrics by separating rolling coverage
+  from the latest one-minute cron slice.

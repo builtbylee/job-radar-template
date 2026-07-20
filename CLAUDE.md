@@ -32,6 +32,11 @@ notification changes also require runtime canaries.
 
 ## Recently completed
 
+- 2026-07-20: Clarified Overview dashboard metrics by separating rolling
+  hourly coverage from the latest one-minute cron slice. The dashboard now
+  shows checked feeds in the target window, due and overdue counts, current
+  batch capacity, estimated full-cycle duration, and the next due employer
+  without changing cadence, matching, alerts, or the visual system.
 - 2026-07-20: Removed real contact names/titles from the public template,
   replaced Lee-specific demo/runtime identifiers, documented optional secret
   names, and added `.DS_Store` hygiene.

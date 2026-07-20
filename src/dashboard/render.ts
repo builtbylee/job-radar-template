@@ -425,11 +425,25 @@ export function renderOverview(d: OverviewData): string {
   const stat = (n: number | string, l: string, accent = false, sub?: string) =>
     `<div class="stat${accent ? " accent" : ""}"><span class="stat-l">${esc(l)}</span><span class="stat-n">${esc(n)}</span>${sub ? `<span class="stat-sub">${sub}</span>` : ""}</div>`;
 
+  const coverage = d.coverageCycle;
+  const coveragePercent =
+    coverage.activeFeeds === 0
+      ? 100
+      : Math.min(
+          100,
+          Math.round((coverage.checkedInWindow / coverage.activeFeeds) * 100),
+        );
+  const coverageWindowLabel = `${coverage.targetWindowMinutes}m`;
+  const nextDueTime = coverage.nextDue ? fmtTime(coverage.nextDue.at) : "—";
+  const nextDueName = coverage.nextDue
+    ? esc(coverage.nextDue.name)
+    : "No enabled feed";
+
   const stats = `
     <div class="stat-grid">
       ${stat(d.activeFeeds, "Active feeds")}
       ${stat(d.watchlistEmployers, "Watchlist")}
-      ${stat(d.dueEmployers, "Currently due")}
+      ${stat(`${coverage.checkedInWindow}/${coverage.activeFeeds}`, `Checked · ${coverageWindowLabel}`, coveragePercent < 95, `${coveragePercent}% of active feeds`)}
       ${stat(d.observationsRecent, "Jobs seen · 7d")}
       ${stat(d.relevantJobsRecent, "Relevant · 7d", true)}
       ${stat(d.contacts.verified, "Verified contacts")}
@@ -451,14 +465,28 @@ export function renderOverview(d: OverviewData): string {
       : latestRun.durationMs < 1_000
         ? `${latestRun.durationMs} ms`
         : `${(latestRun.durationMs / 1_000).toFixed(1)} s`;
+  const coveragePanel = `
+    <div class="panel">
+      <div class="panel-head"><h2>Rolling coverage cycle</h2><span class="muted">Target: every employer every ${coverageWindowLabel}</span></div>
+      <div class="stat-grid">
+        ${stat(`${coverage.checkedInWindow}/${coverage.activeFeeds}`, "Checked in target window", coveragePercent < 95, `${coveragePercent}% covered`)}
+        ${stat(coverage.dueNow, "Due now")}
+        ${stat(coverage.behindSchedule, "Behind schedule", coverage.behindSchedule > 0, "More than 5m overdue")}
+        ${stat(`${coverage.maxPerInvocation}/min`, "Current batch size", false, `${coverage.hourlyCapacity}/hour capacity`)}
+        ${stat(`${coverage.estimatedCycleMinutes}m`, "Estimated full cycle")}
+        ${stat(nextDueTime, "Next due employer", false, nextDueName)}
+      </div>
+      <p class="muted run-details">Job Radar checks a small batch every minute to spread load across ATS providers; this panel shows whether the full employer list is being covered over the rolling target window.</p>
+    </div>`;
+
   const latestRunPanel = `
     <div class="panel">
-      <div class="panel-head"><h2>Latest scheduled run</h2><span class="muted">${latestRun ? fmtTime(latestRun.startedAt) : "—"}</span></div>
+      <div class="panel-head"><h2>Latest one-minute run</h2><span class="muted">${latestRun ? fmtTime(latestRun.startedAt) : "—"}</span></div>
       ${
         latestRun
           ? `<div class="stat-grid">
               ${stat(runStatus, "Status")}
-              ${stat(latestRun.companiesChecked, "Employers checked")}
+              ${stat(latestRun.companiesChecked, "Employers checked in this slice")}
               ${stat(latestRun.jobsObserved, "Jobs observed")}
               ${stat(latestRun.titleMatches, "Title matches")}
               ${stat(latestRun.locationMatches, "Location matches")}
@@ -485,6 +513,7 @@ export function renderOverview(d: OverviewData): string {
     </div>
     <p class="section-title">System</p>
     ${stats}
+    ${coveragePanel}
     ${latestRunPanel}
     <div class="panel">
       <div class="panel-head"><h2>Needs attention</h2></div>
