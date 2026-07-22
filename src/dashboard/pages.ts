@@ -80,8 +80,15 @@ function primaryContactFields(
       <span class="help">Used only for contact enrichment; do not include https:// or @.</span></div>`;
 }
 
-export function renderNewCompany(): string {
+export function renderNewCompany(
+  defaults?: {
+    displayName: string;
+    companyDomain: string | null;
+    candidateId: number;
+  },
+): string {
   return `
+    ${defaults ? `<div class="banner warn">${esc(defaults.displayName)} is saved to your shortlist, but Job Radar cannot monitor it until you configure a working ATS feed or career-page watchlist.</div>` : ""}
     <div class="card">
       <form class="catalog-form" data-mode="create" data-endpoint="/dashboard/api/companies" data-method="POST">
         <div class="form-grid">
@@ -92,7 +99,7 @@ export function renderNewCompany(): string {
             </select>
             <span class="help">Use watchlist only when no reliable ATS feed is available.</span></div>
           <div class="field"><label for="display-name">Company name</label>
-            <input id="display-name" name="displayName" required maxlength="160" autocomplete="organization"></div>
+            <input id="display-name" name="displayName" required maxlength="160" autocomplete="organization" value="${inputValue(defaults?.displayName)}"></div>
           <div class="field feed-field"><label for="careers-url">Careers URL</label>
             <input id="careers-url" name="careersUrl" type="url" placeholder="https://…" maxlength="1000">
             <span class="help">Common Ashby, Greenhouse, Lever, SmartRecruiters and Workable URLs are detected automatically.</span></div>
@@ -103,7 +110,7 @@ export function renderNewCompany(): string {
             <span class="help">Examples: a Greenhouse board slug, an Ashby board slug, or host|tenant|site for Workday.</span></div>
           <div class="field watchlist-field full" hidden><label for="watchlist-url">Career page URL</label>
             <input id="watchlist-url" name="watchlistUrl" type="url" placeholder="https://…" maxlength="1000"></div>
-          ${primaryContactFields(null, null, null, null)}
+          ${primaryContactFields(null, null, null, null, null, defaults?.companyDomain ?? null)}
           <label class="check-field feed-field full">
             <input type="checkbox" name="alertExisting">
             <span>Alert me about relevant jobs already present when this feed is added. Leave off to alert only on later postings.</span>
@@ -246,7 +253,7 @@ export const catalogEditorScript = `
     button.addEventListener('click',async function(){
       var action=button.getAttribute('data-catalog-action');
       if(action==='archive'&&!window.confirm('Archive this employer? Monitoring will stop, but history will be preserved.'))return;
-      button.disabled=true;
+      sectorButton.disabled=true;
       try{
         await api(button.getAttribute('data-endpoint'),'POST',{revision:Number(button.getAttribute('data-revision'))});
         window.location.reload();
@@ -699,11 +706,36 @@ export function renderEmployerDirectory(data: EmployerDirectoryData): string {
       <td data-label="Action">${action}</td>
     </tr>`;
   }).join("");
+  const candidateRows = data.candidates.map((candidate) => `<tr>
+    <td data-label="Employer"><strong>${esc(candidate.displayName)}</strong>${candidate.website ? `<div class="muted">${esc(candidate.website)}</div>` : ""}</td>
+    <td data-label="Sector">${dash(candidate.industry)}</td>
+    <td data-label="Location">${dash(candidate.locationName)}</td>
+    <td data-label="Status">${candidate.monitoring ? `<span class="badge badge-green">monitoring</span>` : `<span class="badge badge-amber">feed setup needed</span>`}</td>
+    <td data-label="Action">${candidate.monitoring ? "" : `<a class="btn primary" href="/dashboard/companies/new?candidate=${candidate.id}">Set up feed</a>`}</td>
+  </tr>`).join("");
+  const externalProvider = data.externalConfigured
+    ? `<div class="discovery-provider">
+         <div><strong>Search the wider People Data Labs company database</strong>
+           <p class="muted">Run only when you choose. A new sector search can use up to ${data.externalResultLimit} credits; cached repeats use none. Daily cap: ${data.externalDailyLimit}.</p></div>
+         <button class="btn primary" type="button" data-sector-search data-max-credits="${data.externalResultLimit}"${data.selectedSector ? "" : " disabled"}>Search selected sector</button>
+       </div>
+       <div id="external-sector-results" class="discovery-results" aria-live="polite"></div>`
+    : `<div class="disabled-note">Optional wider discovery is off. Add <code>PDL_API_KEY</code> as a Worker secret to enable company autocomplete and explicit sector searches. The maintained Job Radar directory below remains available without it.</div>`;
   return `
-    <div class="card">
+    <div class="card discovery-search-card">
+      <h2>Find an employer</h2>
+      <p class="muted">Start typing a company name. Known Job Radar employers are ready to monitor; other results are saved to your shortlist until you configure a career feed.</p>
+      <div class="discovery-autocomplete">
+        <label class="sr-only" for="employer-autocomplete">Company name</label>
+        <input id="employer-autocomplete" type="search" autocomplete="off" placeholder="Start typing a company name…" aria-controls="employer-suggestions" aria-expanded="false">
+        <div id="employer-suggestions" class="discovery-suggestions" role="listbox" hidden></div>
+      </div>
+      <div id="employer-autocomplete-status" class="muted discovery-status" role="status"></div>
+    </div>
+    <div class="card" style="margin-top:20px">
       <form class="controls" method="get" action="/dashboard/discover">
         <input type="search" name="q" value="${inputValue(data.search)}" placeholder="Search employer…" aria-label="Search employer">
-        <select name="sector" aria-label="Sector">${sectorOptions}</select>
+        <select id="directory-sector" name="sector" aria-label="Sector">${sectorOptions}</select>
         <button class="btn" type="submit">Filter</button>
       </form>
       <p class="muted">Browse the maintained starter directory by sector. Adding an employer uses its known feed or watchlist configuration; no scraping or enrichment credits are used.</p>
@@ -711,33 +743,133 @@ export function renderEmployerDirectory(data: EmployerDirectoryData): string {
         <thead><tr><th>Employer</th><th>Sector</th><th>Source</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>
-    </div>`;
+    </div>
+    <div class="card" style="margin-top:20px">
+      <h2>Wider sector discovery</h2>
+      ${externalProvider}
+    </div>
+    ${candidateRows ? `<div class="card" style="margin-top:20px">
+      <h2>Saved employer shortlist</h2>
+      <p class="muted">These companies are deliberately inactive until a working career feed is supplied.</p>
+      <div class="tablewrap"><table>
+        <thead><tr><th>Employer</th><th>Sector</th><th>Location</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>${candidateRows}</tbody>
+      </table></div>
+    </div>` : ""}`;
 }
 
 export const employerDirectoryScript = `
 (function(){
   var csrfMeta=document.querySelector('meta[name="job-radar-csrf"]');
   var csrf=csrfMeta?csrfMeta.getAttribute('content'):'';
-  document.querySelectorAll('[data-directory-add]').forEach(function(button){
-    button.addEventListener('click',async function(){
-      button.disabled=true;
-      try{
+  async function postJson(path,payload){
+    var response=await fetch(path,{method:'POST',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(payload),credentials:'same-origin'});
+    var data=await response.json().catch(function(){return {error:'Unexpected response'};});
+    if(!response.ok)throw new Error(data.error||'Request failed');
+    return data;
+  }
+  async function addDirectory(key,button){
+    button.disabled=true;
+    try{
+      await postJson('/dashboard/api/directory/'+encodeURIComponent(key)+'/add',{});
+      window.location.reload();
+    }catch(error){
+      window.alert(error instanceof Error?error.message:'Request failed');
+      button.disabled=false;
+    }
+  }
+  function bindDirectoryButtons(root){
+    root.querySelectorAll('[data-directory-add]').forEach(function(button){
+      button.addEventListener('click',function(){
         var key=button.getAttribute('data-directory-key');
-        var response=await fetch('/dashboard/api/directory/'+encodeURIComponent(key)+'/add',{
-          method:'POST',
-          headers:{'content-type':'application/json','x-csrf-token':csrf},
-          body:'{}',
-          credentials:'same-origin'
-        });
-        var data=await response.json().catch(function(){return {error:'Unexpected response'};});
-        if(!response.ok)throw new Error(data.error||'Request failed');
-        window.location.reload();
+        if(key)addDirectory(key,button);
+      });
+    });
+  }
+  async function selectExternal(row,button){
+    button.disabled=true;
+    try{
+      var data=await postJson('/dashboard/api/discovery/select',{cacheKey:row.cacheKey,providerCompanyId:row.providerCompanyId});
+      if(data.setupUrl){window.location.href=data.setupUrl;return;}
+      window.location.reload();
+    }catch(error){
+      window.alert(error instanceof Error?error.message:'Request failed');
+      button.disabled=false;
+    }
+  }
+  function resultNode(row,local){
+    var item=document.createElement('div');item.className='discovery-result';item.setAttribute('role','option');
+    var copy=document.createElement('div');copy.className='discovery-result-copy';
+    var name=document.createElement('strong');name.textContent=row.displayName;copy.appendChild(name);
+    var meta=document.createElement('span');
+    var details=local?(row.sectors||[]):[row.industry,row.locationName,row.website].filter(Boolean);
+    meta.textContent=details.join(' · ')||(local?'Job Radar directory':'People Data Labs');copy.appendChild(meta);
+    var action=document.createElement('button');action.className='btn primary';action.type='button';
+    if(local){
+      action.textContent=row.monitoring?'Monitoring':'Add to monitoring';action.disabled=!!row.monitoring;
+      action.addEventListener('click',function(){addDirectory(row.directoryKey,action);});
+    }else{
+      action.textContent=row.directoryKey?'Add to monitoring':'Save and set up feed';
+      action.addEventListener('click',function(){selectExternal(row,action);});
+    }
+    item.appendChild(copy);item.appendChild(action);return item;
+  }
+  function renderResults(container,rows){
+    container.replaceChildren();
+    if(!rows.length){var empty=document.createElement('p');empty.className='muted discovery-empty';empty.textContent='No companies found.';container.appendChild(empty);return;}
+    rows.forEach(function(row){container.appendChild(resultNode(row,false));});
+  }
+  bindDirectoryButtons(document);
+  var input=document.getElementById('employer-autocomplete');
+  var suggestions=document.getElementById('employer-suggestions');
+  var autocompleteStatus=document.getElementById('employer-autocomplete-status');
+  var timer=null,controller=null;
+  if(input&&suggestions){
+    input.addEventListener('input',function(){
+      clearTimeout(timer);if(controller)controller.abort();
+      var q=input.value.trim();
+      if(q.length<2){suggestions.hidden=true;suggestions.replaceChildren();input.setAttribute('aria-expanded','false');if(autocompleteStatus)autocompleteStatus.textContent='';return;}
+      timer=setTimeout(async function(){
+        controller=new AbortController();if(autocompleteStatus)autocompleteStatus.textContent='Searching…';
+        try{
+          var response=await fetch('/dashboard/api/discovery/autocomplete?q='+encodeURIComponent(q),{credentials:'same-origin',signal:controller.signal});
+          var data=await response.json().catch(function(){return {error:'Unexpected response'};});
+          if(!response.ok)throw new Error(data.error||'Search failed');
+          suggestions.replaceChildren();
+          (data.localRows||[]).forEach(function(row){suggestions.appendChild(resultNode(row,true));});
+          (data.externalRows||[]).forEach(function(row){suggestions.appendChild(resultNode(row,false));});
+          if(!suggestions.childElementCount){var empty=document.createElement('p');empty.className='muted discovery-empty';empty.textContent='No companies found.';suggestions.appendChild(empty);}
+          suggestions.hidden=false;input.setAttribute('aria-expanded','true');
+          if(autocompleteStatus)autocompleteStatus.textContent=data.providerError||(!data.externalConfigured?'Showing the maintained Job Radar directory. Configure People Data Labs for wider autocomplete.':'');
+        }catch(error){
+          if(error&&error.name==='AbortError')return;
+          if(autocompleteStatus)autocompleteStatus.textContent=(error&&error.message)||'Search failed';
+        }
+      },250);
+    });
+  }
+  var sectorButton=document.querySelector('[data-sector-search]');
+  var sector=document.getElementById('directory-sector');
+  var sectorResults=document.getElementById('external-sector-results');
+  if(sectorButton&&sector&&sectorResults){
+    sector.addEventListener('change',function(){sectorButton.disabled=!sector.value;});
+    sectorButton.addEventListener('click',async function(){
+      var selected=sector.value;var maxCredits=Number(sectorButton.getAttribute('data-max-credits'));
+      if(!selected){window.alert('Select a sector first.');return;}
+      if(!window.confirm('Search People Data Labs for '+selected+'? This may use up to '+maxCredits+' credits.'))return;
+      sectorButton.disabled=true;
+      try{
+        sectorResults.textContent='Searching…';
+        var data=await postJson('/dashboard/api/discovery/sector-search',{sector:selected,maxCredits:maxCredits});
+        renderResults(sectorResults,data.rows||[]);
+        var note=document.createElement('p');note.className='muted discovery-cost';note.textContent=data.cached?'Cached result — no credits used.':'Credits used: '+data.creditsUsed+'.';sectorResults.prepend(note);
       }catch(error){
-        window.alert(error instanceof Error?error.message:'Request failed');
-        button.disabled=false;
+        sectorResults.textContent=error instanceof Error?error.message:'Search failed';
+      }finally{
+        sectorButton.disabled=false;
       }
     });
-  });
+  }
 })();`;
 
 // ---------------------------------------------------------------------------

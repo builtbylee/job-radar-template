@@ -18,6 +18,8 @@ This starter includes:
   outreach, plus latest-run findings
 - a sector-filtered employer directory for adding known feeds without manual
   ATS configuration
+- optional company-name autocomplete and wider sector discovery through People
+  Data Labs, with server-side caching and hard credit caps
 - optional, review-gated contact enrichment through Hunter, Wiza, Lusha,
   BetterContact, or FullEnrich using your own provider account
 - optional, approval-gated Gmail outreach
@@ -110,6 +112,8 @@ pre-existing vacancy.
 - **Contacts:** follow [the low-friction enrichment workflow](docs/CONTACT_ENRICHMENT.md).
 - **Employer discovery:** use Dashboard → Discover to filter the maintained
   starter directory by sector and add an employer's known feed or watchlist.
+  For a wider database and company-name autocomplete, optionally configure
+  People Data Labs as described below.
 - **Dashboard login:** see [authentication options](docs/AUTHENTICATION.md).
 
 ## Optional outreach
@@ -142,6 +146,7 @@ Optional secret names:
 | Hunter | `HUNTER_API_KEY` |
 | BetterContact | `BETTERCONTACT_API_KEY` |
 | FullEnrich | `FULLENRICH_API_KEY` |
+| People Data Labs company discovery | `PDL_API_KEY` |
 
 Example:
 
@@ -157,6 +162,27 @@ email. Results never overwrite contact data automatically. Set
 `CONTACT_ENRICHMENT_DAILY_LIMIT` in `wrangler.jsonc` to cap throughput and
 daily submissions. The starter defaults are one request per scheduled run and
 ten new provider submissions per UTC day.
+
+## Optional wider employer discovery
+
+The maintained Job Radar employer directory works without an external
+provider. To search the wider People Data Labs company database, add your own
+key as a Worker secret:
+
+```bash
+npx wrangler secret put PDL_API_KEY
+```
+
+Company-name autocomplete is cached for 24 hours and does not consume PDL
+credits. Wider sector searches run only after an explicit confirmation in the
+dashboard, are cached for seven days, and may consume one credit per returned
+company. `COMPANY_DISCOVERY_RESULT_LIMIT` caps each search and
+`COMPANY_DISCOVERY_DAILY_LIMIT` caps total daily use; the starter defaults are
+10 and 20 respectively.
+
+External results are saved as inactive shortlist candidates. Job Radar will
+not monitor them until you provide and validate a real ATS feed or career-page
+URL. The PDL key stays server-side and is never returned to the browser.
 
 ## Development
 

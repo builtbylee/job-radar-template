@@ -36,7 +36,15 @@ import {
   clampLimit,
   clampOffset,
   getEmployerDirectory,
+  getEmployerAutocomplete,
 } from "./queries";
+import {
+  autocompleteCompanies,
+  companyDiscoveryJsonBody,
+  CompanyDiscoveryError,
+  searchCompaniesBySector,
+  selectCompanyDiscoveryResult,
+} from "../company-discovery";
 
 function json(
   data: unknown,
@@ -191,6 +199,58 @@ export async function handleDashboardApi(
         ),
       );
     }
+    if (path === "/dashboard/api/discovery/autocomplete") {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      const query = url.searchParams.get("q") ?? "";
+      const localRows = await getEmployerAutocomplete(env, query);
+      let externalRows: Awaited<ReturnType<typeof autocompleteCompanies>>["rows"] = [];
+      let externalConfigured = false;
+      let providerError: string | null = null;
+      try {
+        const external = await autocompleteCompanies(env, query);
+        externalConfigured = external.configured;
+        const localNames = new Set(
+          localRows.map((row) => row.displayName.toLocaleLowerCase("en-GB")),
+        );
+        externalRows = external.rows.filter(
+          (row) => !localNames.has(row.displayName.toLocaleLowerCase("en-GB")),
+        );
+      } catch (error) {
+        if (error instanceof CompanyDiscoveryError) {
+          providerError = error.message;
+        } else {
+          throw error;
+        }
+      }
+      return json({
+        localRows,
+        externalRows,
+        externalConfigured,
+        providerError,
+      });
+    }
+    if (path === "/dashboard/api/discovery/sector-search") {
+      if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+      const body = await companyDiscoveryJsonBody(request);
+      return json(await searchCompaniesBySector(env, body.sector, body.maxCredits));
+    }
+    if (path === "/dashboard/api/discovery/select") {
+      if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+      const body = await companyDiscoveryJsonBody(request);
+      const selected = await selectCompanyDiscoveryResult(
+        env,
+        actor,
+        body.cacheKey,
+        body.providerCompanyId,
+      );
+      if (selected.kind === "directory") {
+        return json({
+          kind: "monitoring",
+          ...(await addEmployerFromDirectory(env, actor, selected.directoryKey)),
+        }, 201);
+      }
+      return json(selected, 201);
+    }
     if (path.startsWith("/dashboard/api/directory/")) {
       const suffix = path.slice("/dashboard/api/directory/".length);
       const segments = suffix.split("/").map((segment) => decodeURIComponent(segment));
@@ -253,6 +313,9 @@ export async function handleDashboardApi(
       return json({ error: error.message }, error.status);
     }
     if (error instanceof ContactEnrichmentError) {
+      return json({ error: error.message }, error.status);
+    }
+    if (error instanceof CompanyDiscoveryError) {
       return json({ error: error.message }, error.status);
     }
     console.error(

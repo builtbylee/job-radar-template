@@ -41,6 +41,7 @@ import {
   renderEmployerDirectory,
   employerDirectoryScript,
 } from "./pages";
+import { getCompanyDiscoveryCandidate } from "../company-discovery";
 
 function htmlResponse(
   html: string,
@@ -156,12 +157,20 @@ export async function handleDashboardRequest(
       );
     }
     if (path === "/dashboard/companies/new") {
+      const candidateId = Number.parseInt(url.searchParams.get("candidate") ?? "", 10);
+      const candidate = Number.isSafeInteger(candidateId)
+        ? await getCompanyDiscoveryCandidate(env, candidateId)
+        : null;
       return pageResponse(
         dashboardShell({
           title: "Add employer",
           active: "companies",
           eyebrow: "Catalog",
-          body: renderNewCompany(),
+          body: renderNewCompany(candidate ? {
+            displayName: candidate.displayName,
+            companyDomain: candidate.website,
+            candidateId: candidate.id,
+          } : undefined),
           extraScript: catalogEditorScript,
         }),
       );

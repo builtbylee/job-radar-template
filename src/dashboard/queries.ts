@@ -17,6 +17,13 @@ import {
   enrichmentProviderAvailability,
   type ContactEnrichmentProvider,
 } from "../contact-enrichment";
+import {
+  companyDiscoveryConfigured,
+  companyDiscoveryDailyLimit,
+  companyDiscoveryResultLimit,
+  getCompanyDiscoveryCandidates,
+  type CompanyDiscoveryCandidate,
+} from "../company-discovery";
 
 const RECENT_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const DEFAULT_CHECK_INTERVAL_MINUTES = 60;
@@ -588,6 +595,54 @@ export interface EmployerDirectoryData {
   rows: EmployerDirectoryRow[];
   selectedSector: string | null;
   search: string;
+  externalConfigured: boolean;
+  externalResultLimit: number;
+  externalDailyLimit: number;
+  candidates: CompanyDiscoveryCandidate[];
+}
+
+export interface EmployerAutocompleteRow {
+  directoryKey: string;
+  displayName: string;
+  sectors: string[];
+  monitoring: boolean;
+}
+
+export async function getEmployerAutocomplete(
+  env: DashboardEnv,
+  rawSearch: string,
+): Promise<EmployerAutocompleteRow[]> {
+  const search = rawSearch.trim().slice(0, 80);
+  if (search.length < 2) return [];
+  const escaped = search.replace(/[\\%_]/g, "\\$&");
+  const rows = await env.DB.prepare(
+    `SELECT d.directory_key, d.display_name,
+            GROUP_CONCAT(s.sector, '||') AS sectors,
+            CASE WHEN c.name IS NOT NULL OR w.name IS NOT NULL THEN 1 ELSE 0 END AS monitoring
+     FROM employer_directory d
+     LEFT JOIN employer_directory_sectors s
+       ON s.directory_key = d.directory_key
+     LEFT JOIN companies c
+       ON d.source_type = 'company'
+      AND c.display_name = d.display_name COLLATE NOCASE
+      AND c.archived_at IS NULL
+     LEFT JOIN watchlist_pages w
+       ON d.source_type = 'watchlist'
+      AND w.display_name = d.display_name COLLATE NOCASE
+      AND w.archived_at IS NULL
+     WHERE d.enabled = 1 AND d.display_name LIKE ? ESCAPE '\\'
+     GROUP BY d.directory_key
+     ORDER BY d.display_name COLLATE NOCASE
+     LIMIT 10`,
+  )
+    .bind(`${escaped}%`)
+    .all<Record<string, unknown>>();
+  return rows.results.map((row) => ({
+    directoryKey: String(row.directory_key),
+    displayName: String(row.display_name),
+    sectors: String(row.sectors ?? "").split("||").filter(Boolean),
+    monitoring: Number(row.monitoring) === 1,
+  }));
 }
 
 export async function getEmployerDirectory(
@@ -648,6 +703,10 @@ export async function getEmployerDirectory(
     sectors,
     selectedSector: sector,
     search: normalizedSearch,
+    externalConfigured: companyDiscoveryConfigured(env),
+    externalResultLimit: companyDiscoveryResultLimit(env),
+    externalDailyLimit: companyDiscoveryDailyLimit(env),
+    candidates: await getCompanyDiscoveryCandidates(env),
     rows: rows.results.map((row) => ({
       key: String(row.directory_key),
       displayName: String(row.display_name),
@@ -957,6 +1016,10 @@ export async function getSettings(env: DashboardEnv): Promise<SettingsData> {
         env.CONTACT_ENRICHMENT_MAX_PER_INVOCATION ?? null,
       CONTACT_ENRICHMENT_DAILY_LIMIT:
         env.CONTACT_ENRICHMENT_DAILY_LIMIT ?? null,
+      COMPANY_DISCOVERY_RESULT_LIMIT:
+        env.COMPANY_DISCOVERY_RESULT_LIMIT ?? null,
+      COMPANY_DISCOVERY_DAILY_LIMIT:
+        env.COMPANY_DISCOVERY_DAILY_LIMIT ?? null,
       STARTER_CATALOG_MODE: env.STARTER_CATALOG_MODE ?? null,
     },
     outreachEnabled: env.OUTREACH_ENABLED === "true",
@@ -968,6 +1031,7 @@ export async function getSettings(env: DashboardEnv): Promise<SettingsData> {
       { name: "HUNTER_API_KEY", configured: secretPresent(env.HUNTER_API_KEY) },
       { name: "BETTERCONTACT_API_KEY", configured: secretPresent(env.BETTERCONTACT_API_KEY) },
       { name: "FULLENRICH_API_KEY", configured: secretPresent(env.FULLENRICH_API_KEY) },
+      { name: "PDL_API_KEY", configured: secretPresent(env.PDL_API_KEY) },
       { name: "GOOGLE_GMAIL_CLIENT_ID", configured: secretPresent(env.GOOGLE_GMAIL_CLIENT_ID) },
       { name: "GOOGLE_GMAIL_CLIENT_SECRET", configured: secretPresent(env.GOOGLE_GMAIL_CLIENT_SECRET) },
       { name: "GOOGLE_GMAIL_REFRESH_TOKEN", configured: secretPresent(env.GOOGLE_GMAIL_REFRESH_TOKEN) },
