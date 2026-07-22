@@ -92,6 +92,7 @@ export function coverageBadge(status: string): string {
 export type NavKey =
   | "overview"
   | "companies"
+  | "discover"
   | "contacts"
   | "jobs"
   | "reliability"
@@ -101,6 +102,7 @@ export type NavKey =
 const NAV: { key: NavKey; label: string; href: string; icon: string }[] = [
   { key: "overview", label: "Overview", href: "/dashboard", icon: "overview" },
   { key: "companies", label: "Companies", href: "/dashboard/companies", icon: "companies" },
+  { key: "discover", label: "Discover", href: "/dashboard/discover", icon: "discover" },
   { key: "contacts", label: "Contacts", href: "/dashboard/contacts", icon: "contacts" },
   { key: "jobs", label: "Jobs", href: "/dashboard/jobs", icon: "jobs" },
   { key: "reliability", label: "Reliability", href: "/dashboard/reliability", icon: "reliability" },
@@ -117,6 +119,8 @@ const ICON_PATHS: Record<string, string> = {
     '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>',
   companies:
     '<path d="M3 21h18"/><path d="M5 21V6l7-3 7 3v15"/><path d="M9 9.5h.01M12.5 9.5h.01M9 13h.01M12.5 13h.01"/>',
+  discover:
+    '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/><path d="M11 7v8M7 11h8"/>',
   contacts:
     '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/>',
   jobs:

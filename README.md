@@ -7,7 +7,8 @@ personal computer needs to stay online.
 
 This starter includes:
 
-- 225 live ATS feeds and 23 fallback career-page watchlists
+- 225 preconfigured ATS feeds and 23 fallback career-page watchlists available
+  in the employer directory
 - hourly, staggered employer checks
 - London location matching by default, with editable target locations in the
   dashboard
@@ -15,11 +16,20 @@ This starter includes:
 - silent coverage-loss detection and an observation ledger
 - an authenticated dashboard for companies, contacts, jobs, reliability, and
   outreach, plus latest-run findings
-- optional, approval-gated Gmail outreach and contact enrichment integrations
+- a sector-filtered employer directory for adding known feeds without manual
+  ATS configuration
+- optional, review-gated contact enrichment through Hunter, Wiza, Lusha,
+  BetterContact, or FullEnrich using your own provider account
+- optional, approval-gated Gmail outreach
 - one-message alert composition that degrades cleanly from draft-ready contact,
   to contact-only, to job-only
 
 The employer catalog and feed configuration are supplied as starter data.
+New installations use directory-only mode: no starter employer is monitored
+until you add it from Dashboard → Discover. Set `STARTER_CATALOG_MODE` to
+`"all"` before the first scheduled run only if you deliberately want every
+starter feed enabled. Changing back to directory mode never silently archives
+employers you already monitor.
 Real contact names, person-specific email addresses, credentials, account IDs,
 and deployment details are deliberately excluded. Build your own contact layer
 privately and verify every contact before use.
@@ -98,6 +108,8 @@ pre-existing vacancy.
 - **Cadence:** change `CHECK_INTERVAL_MINUTES` and
   `MAX_COMPANIES_PER_INVOCATION` in `wrangler.jsonc`.
 - **Contacts:** follow [the low-friction enrichment workflow](docs/CONTACT_ENRICHMENT.md).
+- **Employer discovery:** use Dashboard → Discover to filter the maintained
+  starter directory by sector and add an employer's known feed or watchlist.
 - **Dashboard login:** see [authentication options](docs/AUTHENTICATION.md).
 
 ## Optional outreach
@@ -136,6 +148,15 @@ Example:
 ```bash
 npx wrangler secret put HUNTER_API_KEY
 ```
+
+Contact enrichment is deliberately manual and review-gated: select a known
+person from an employer page, choose a configured provider, confirm the
+potential credit use, then accept or reject the returned identity and work
+email. Results never overwrite contact data automatically. Set
+`CONTACT_ENRICHMENT_MAX_PER_INVOCATION` and
+`CONTACT_ENRICHMENT_DAILY_LIMIT` in `wrangler.jsonc` to cap throughput and
+daily submissions. The starter defaults are one request per scheduled run and
+ten new provider submissions per UTC day.
 
 ## Development
 

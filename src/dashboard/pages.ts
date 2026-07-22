@@ -7,6 +7,7 @@ import { esc, fmtTime, emailBadge, coverageBadge, extLink } from "./render";
 import { PROVIDERS } from "../companies";
 import type {
   CompanyDetail,
+  EmployerDirectoryData,
   JobRow,
   JobsQuery,
   ContactRow,
@@ -59,6 +60,8 @@ function primaryContactFields(
   title: string | null,
   email: string | null,
   status: string | null,
+  linkedInUrl: string | null = null,
+  companyDomain: string | null = null,
 ): string {
   return `
     <div class="field"><label for="contact-name">Primary contact name</label>
@@ -69,7 +72,12 @@ function primaryContactFields(
       <input id="contact-email" name="contactEmail" type="email" value="${inputValue(email)}" autocomplete="email"></div>
     <div class="field"><label for="contact-status">Email evidence</label>
       <select id="contact-status" name="contactEmailStatus">${emailStatusOptions(status)}</select>
-      <span class="help">Only integrations can assign provider-verified status. You can mark an address verified by you.</span></div>`;
+      <span class="help">Only integrations can assign provider-verified status. You can mark an address verified by you.</span></div>
+    <div class="field"><label for="contact-linkedin">Contact LinkedIn URL</label>
+      <input id="contact-linkedin" name="contactLinkedInUrl" type="url" value="${inputValue(linkedInUrl)}" placeholder="https://www.linkedin.com/in/…"></div>
+    <div class="field"><label for="company-domain">Company email domain</label>
+      <input id="company-domain" name="companyDomain" value="${inputValue(companyDomain)}" placeholder="example.com" maxlength="253">
+      <span class="help">Used only for contact enrichment; do not include https:// or @.</span></div>`;
 }
 
 export function renderNewCompany(): string {
@@ -128,7 +136,8 @@ export const catalogEditorScript = `
       name:field(form,'contactName')||null,
       title:field(form,'contactTitle')||null,
       email:field(form,'contactEmail')||null,
-      emailStatus:field(form,'contactEmailStatus')||null
+      emailStatus:field(form,'contactEmailStatus')||null,
+      linkedInUrl:field(form,'contactLinkedInUrl')||null
     };
   }
   function companyPayload(form){
@@ -140,6 +149,7 @@ export const catalogEditorScript = `
       identifier:kind==='feed'?field(form,'identifier'):null,
       careersUrl:kind==='feed'?(field(form,'careersUrl')||null):null,
       watchlistUrl:kind==='watchlist'?field(form,'watchlistUrl'):null,
+      companyDomain:field(form,'companyDomain')||null,
       contact:contactPayload(form),
       alertExisting:checked(form,'alertExisting'),
       revision:field(form,'revision')?Number(field(form,'revision')):null
@@ -275,6 +285,38 @@ export const catalogEditorScript = `
       }
     });
   });
+  document.querySelectorAll('.enrichment-form').forEach(function(form){
+    form.addEventListener('submit',async function(event){
+      event.preventDefault();
+      var provider=field(form,'provider');
+      var contactId=field(form,'contactId');
+      if(!window.confirm('Use '+provider+' for this contact? This may consume provider credits.'))return;
+      setStatus(form,'Queued for enrichment…','');
+      try{
+        await api(form.getAttribute('data-endpoint'),'POST',{
+          provider:provider,
+          contactId:contactId?Number(contactId):null
+        });
+        window.location.reload();
+      }catch(error){
+        setStatus(form,error instanceof Error?error.message:'Request failed','error');
+      }
+    });
+  });
+  document.querySelectorAll('[data-enrichment-review]').forEach(function(button){
+    button.addEventListener('click',async function(){
+      var action=button.getAttribute('data-enrichment-review');
+      if(action==='accept'&&!window.confirm('Accept this provider result and update the contact record?'))return;
+      button.disabled=true;
+      try{
+        await api(button.getAttribute('data-endpoint'),'POST',{});
+        window.location.reload();
+      }catch(error){
+        window.alert(error instanceof Error?error.message:'Request failed');
+        button.disabled=false;
+      }
+    });
+  });
 })();`;
 
 // ---------------------------------------------------------------------------
@@ -343,7 +385,14 @@ export function renderCompanyDetail(detail: CompanyDetail): string {
           <div class="field full"><label for="display-name">Company name</label>
             <input id="display-name" name="displayName" value="${inputValue(base.displayName)}" required maxlength="160"></div>
           ${sourceFields}
-          ${primaryContactFields(base.contactName, base.contactTitle, base.contactEmail, base.contactEmailStatus)}
+          ${primaryContactFields(
+            base.contactName,
+            base.contactTitle,
+            base.contactEmail,
+            base.contactEmailStatus,
+            base.contactLinkedInUrl,
+            base.companyDomain,
+          )}
         </div>
         <div class="form-actions">
           <button class="btn" type="submit" data-action="validate">Validate source</button>
@@ -412,6 +461,8 @@ export function renderCompanyDetail(detail: CompanyDetail): string {
               <input id="secondary-email-${id}" name="contactEmail" type="email" value="${inputValue(contactRow.contact_email)}"></div>
             <div class="field"><label for="secondary-status-${id}">Email evidence</label>
               <select id="secondary-status-${id}" name="contactEmailStatus">${emailStatusOptions(status)}</select></div>
+            <div class="field full"><label for="secondary-linkedin-${id}">LinkedIn URL</label>
+              <input id="secondary-linkedin-${id}" name="contactLinkedInUrl" type="url" value="${inputValue(contactRow.contact_linkedin_url)}" placeholder="https://www.linkedin.com/in/…"></div>
           </div>
           <div class="form-actions">
             <button class="btn" type="submit">Save contact</button>
@@ -438,6 +489,8 @@ export function renderCompanyDetail(detail: CompanyDetail): string {
             <input id="secondary-new-email" name="contactEmail" type="email"></div>
           <div class="field"><label for="secondary-new-status">Email evidence</label>
             <select id="secondary-new-status" name="contactEmailStatus">${emailStatusOptions(null)}</select></div>
+          <div class="field full"><label for="secondary-new-linkedin">LinkedIn URL</label>
+            <input id="secondary-new-linkedin" name="contactLinkedInUrl" type="url" placeholder="https://www.linkedin.com/in/…"></div>
         </div>
         <div class="form-actions">
           <button class="btn" type="submit">Add secondary contact</button>
@@ -532,14 +585,160 @@ export function renderCompanyDetail(detail: CompanyDetail): string {
       }
     </div>`;
 
+  const configuredProviders = Object.entries(detail.enrichmentProviders)
+    .filter(([, configured]) => configured)
+    .map(([provider]) =>
+      `<option value="${esc(provider)}">${esc(provider.replace(/_/g, " "))}</option>`,
+    )
+    .join("");
+  const contactOptions = [
+    `<option value="">Primary — ${esc(base.contactName ?? "not named")}</option>`,
+    ...detail.secondaryContacts.map((contact) =>
+      `<option value="${esc(str(contact.id))}">${esc(str(contact.contact_name))}</option>`,
+    ),
+  ].join("");
+  const enrichmentRows = detail.enrichmentJobs
+    .map((job) => {
+      const status = str(job.status);
+      const complete = status === "complete";
+      const requestedContact = [str(job.input_name), str(job.input_title)]
+        .filter(Boolean)
+        .map(esc)
+        .join(" · ");
+      const result = complete
+        ? `<strong>${esc(str(job.result_email))}</strong>
+           <div class="muted">${[str(job.result_name) || str(job.input_name), str(job.result_title)]
+             .filter(Boolean)
+             .map(esc)
+             .join(" · ")}</div>
+           ${str(job.result_linkedin_url)
+             ? `<div>${extLink(str(job.result_linkedin_url), "LinkedIn profile")}</div>`
+             : ""}`
+        : str(job.last_error)
+          ? esc(str(job.last_error))
+          : "—";
+      const actions = complete
+        ? `<button class="btn primary" type="button" data-enrichment-review="accept"
+              data-endpoint="/dashboard/api/enrichment/${esc(str(job.id))}/accept">Accept</button>
+           <button class="btn" type="button" data-enrichment-review="reject"
+              data-endpoint="/dashboard/api/enrichment/${esc(str(job.id))}/reject">Reject</button>`
+        : "";
+      return `<tr>
+        <td data-label="Requested contact">${requestedContact}</td>
+        <td data-label="Provider">${esc(str(job.provider))}</td>
+        <td data-label="Status"><span class="badge">${esc(status)}</span></td>
+        <td data-label="Result">${result}</td>
+        <td data-label="Credits">${dash(job.credits_used)}</td>
+        <td data-label="Actions">${actions}</td>
+      </tr>`;
+    })
+    .join("");
+  const enrichment = `
+    <div class="card"><h2>Contact enrichment</h2>
+      <p class="muted">Requests run in the background and may consume provider credits. Results never replace contact data until you accept them.</p>
+      ${
+        configuredProviders
+          ? `<form class="enrichment-form" data-endpoint="/dashboard/api/companies/${encodeURIComponent(base.key)}/enrichment">
+               <div class="form-grid">
+                 <div class="field"><label for="enrichment-contact">Contact</label>
+                   <select id="enrichment-contact" name="contactId">${contactOptions}</select></div>
+                 <div class="field"><label for="enrichment-provider">Provider</label>
+                   <select id="enrichment-provider" name="provider">${configuredProviders}</select></div>
+               </div>
+               <div class="form-actions"><button class="btn primary" type="submit">Find work email</button>
+                 <span class="form-status" role="status"></span></div>
+             </form>`
+          : `<div class="disabled-note">No enrichment provider is configured. Add a supported API key as a Cloudflare Worker secret.</div>`
+      }
+      ${
+        enrichmentRows
+          ? `<div class="tablewrap" style="margin-top:16px"><table>
+               <thead><tr><th>Requested contact</th><th>Provider</th><th>Status</th><th>Provider result</th><th>Credits</th><th>Actions</th></tr></thead>
+               <tbody>${enrichmentRows}</tbody>
+             </table></div>`
+          : `<p class="muted" style="margin-top:16px">No enrichment requests yet.</p>`
+      }
+    </div>`;
+
   return `
     ${base.archivedAt === null ? "" : `<div class="archived-strip">This employer is archived. Monitoring is stopped; history remains available.</div>`}
     <div class="cols">${monitoring}${editor}</div>
     <div class="cols" style="margin-top:20px">${secondaryContacts}${evidence}</div>
+    <div style="margin-top:20px">${enrichment}</div>
     <div style="margin-top:20px">${jobs}</div>
     <div class="cols" style="margin-top:20px">${incidents}${outreach}</div>
     <div style="margin-top:20px">${audit}</div>`;
 }
+
+// ---------------------------------------------------------------------------
+// Employer discovery
+// ---------------------------------------------------------------------------
+
+export function renderEmployerDirectory(data: EmployerDirectoryData): string {
+  const sectorOptions = [
+    `<option value="">All sectors</option>`,
+    ...data.sectors.map((sector) =>
+      `<option value="${esc(sector)}"${data.selectedSector === sector ? " selected" : ""}>${esc(sector)}</option>`,
+    ),
+  ].join("");
+  const rows = data.rows.map((row) => {
+    const state = row.monitoring
+      ? `<span class="badge badge-green">monitoring</span>`
+      : row.archived
+        ? `<span class="badge badge-amber">archived</span>`
+        : `<span class="badge badge-missing">not added</span>`;
+    const action = row.monitoring
+      ? ""
+      : `<button class="btn primary" type="button" data-directory-add
+            data-directory-key="${esc(row.key)}">${row.archived ? "Restore" : "Add to monitoring"}</button>`;
+    return `<tr>
+      <td data-label="Employer"><strong>${esc(row.displayName)}</strong></td>
+      <td data-label="Sector">${row.sectors.map((sector) => `<span class="badge">${esc(sector)}</span>`).join(" ")}</td>
+      <td data-label="Source">${esc(row.provider ?? "career-page watchlist")}</td>
+      <td data-label="Status">${state}</td>
+      <td data-label="Action">${action}</td>
+    </tr>`;
+  }).join("");
+  return `
+    <div class="card">
+      <form class="controls" method="get" action="/dashboard/discover">
+        <input type="search" name="q" value="${inputValue(data.search)}" placeholder="Search employer…" aria-label="Search employer">
+        <select name="sector" aria-label="Sector">${sectorOptions}</select>
+        <button class="btn" type="submit">Filter</button>
+      </form>
+      <p class="muted">Browse the maintained starter directory by sector. Adding an employer uses its known feed or watchlist configuration; no scraping or enrichment credits are used.</p>
+      <div class="tablewrap"><table>
+        <thead><tr><th>Employer</th><th>Sector</th><th>Source</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>
+    </div>`;
+}
+
+export const employerDirectoryScript = `
+(function(){
+  var csrfMeta=document.querySelector('meta[name="job-radar-csrf"]');
+  var csrf=csrfMeta?csrfMeta.getAttribute('content'):'';
+  document.querySelectorAll('[data-directory-add]').forEach(function(button){
+    button.addEventListener('click',async function(){
+      button.disabled=true;
+      try{
+        var key=button.getAttribute('data-directory-key');
+        var response=await fetch('/dashboard/api/directory/'+encodeURIComponent(key)+'/add',{
+          method:'POST',
+          headers:{'content-type':'application/json','x-csrf-token':csrf},
+          body:'{}',
+          credentials:'same-origin'
+        });
+        var data=await response.json().catch(function(){return {error:'Unexpected response'};});
+        if(!response.ok)throw new Error(data.error||'Request failed');
+        window.location.reload();
+      }catch(error){
+        window.alert(error instanceof Error?error.message:'Request failed');
+        button.disabled=false;
+      }
+    });
+  });
+})();`;
 
 // ---------------------------------------------------------------------------
 // Jobs

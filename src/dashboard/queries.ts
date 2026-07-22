@@ -13,6 +13,10 @@ import {
   getTargetLocations,
   type TargetLocation,
 } from "../location-preferences";
+import {
+  enrichmentProviderAvailability,
+  type ContactEnrichmentProvider,
+} from "../contact-enrichment";
 
 const RECENT_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const DEFAULT_CHECK_INTERVAL_MINUTES = 60;
@@ -302,6 +306,8 @@ export interface CompanyListRow {
   contactTitle: string | null;
   contactEmail: string | null;
   contactEmailStatus: string | null;
+  contactLinkedInUrl: string | null;
+  companyDomain: string | null;
   contactSource: "d1";
   isExecutiveFallback: boolean;
   archivedAt: number | null;
@@ -327,6 +333,7 @@ export async function getCompanies(env: DashboardEnv): Promise<CompanyListRow[]>
         `SELECT name, display_name, provider, identifier, careers_url, enabled,
                 last_success_at, next_check_at, consecutive_failures,
                 contact_name, contact_title, contact_email, contact_email_status,
+                contact_linkedin_url, company_domain,
                 archived_at, revision
          FROM companies`,
       )
@@ -335,7 +342,8 @@ export async function getCompanies(env: DashboardEnv): Promise<CompanyListRow[]>
       .prepare(
         `SELECT name, display_name, url, enabled, next_check_at, last_checked_at,
                 consecutive_failures, contact_name, contact_title, contact_email,
-                contact_email_status, archived_at, revision
+                contact_email_status, contact_linkedin_url, company_domain,
+                archived_at, revision
          FROM watchlist_pages`,
       )
       .all(),
@@ -391,6 +399,8 @@ export async function getCompanies(env: DashboardEnv): Promise<CompanyListRow[]>
       contactTitle: (r.contact_title as string) ?? null,
       contactEmail: (r.contact_email as string) ?? null,
       contactEmailStatus: (r.contact_email_status as string) ?? null,
+      contactLinkedInUrl: (r.contact_linkedin_url as string) ?? null,
+      companyDomain: (r.company_domain as string) ?? null,
       contactSource: "d1",
       isExecutiveFallback: isExecFallback((r.contact_title as string) ?? null),
       archivedAt: (r.archived_at as number) ?? null,
@@ -423,6 +433,8 @@ export async function getCompanies(env: DashboardEnv): Promise<CompanyListRow[]>
       contactTitle: (r.contact_title as string) ?? null,
       contactEmail: (r.contact_email as string) ?? null,
       contactEmailStatus: (r.contact_email_status as string) ?? null,
+      contactLinkedInUrl: (r.contact_linkedin_url as string) ?? null,
+      companyDomain: (r.company_domain as string) ?? null,
       contactSource: "d1",
       isExecutiveFallback: isExecFallback((r.contact_title as string) ?? null),
       archivedAt: (r.archived_at as number) ?? null,
@@ -446,6 +458,8 @@ export interface CompanyDetail {
   verificationEvidence: Record<string, unknown>[];
   secondaryContacts: Record<string, unknown>[];
   auditLog: Record<string, unknown>[];
+  enrichmentJobs: Record<string, unknown>[];
+  enrichmentProviders: Record<ContactEnrichmentProvider, boolean>;
 }
 
 export async function getCompanyDetail(
@@ -464,6 +478,7 @@ export async function getCompanyDetail(
     hunterVer,
     secondaryContacts,
     auditLog,
+    enrichmentJobs,
   ] = await Promise.all([
     db
       .prepare(
@@ -506,7 +521,8 @@ export async function getCompanyDetail(
     db
       .prepare(
         `SELECT id, contact_name, contact_title, contact_email,
-                contact_email_status, revision, updated_at
+                contact_email_status, contact_linkedin_url, revision,
+                updated_at
          FROM secondary_contacts
          WHERE source_name = ? AND archived_at IS NULL
          ORDER BY id`,
@@ -519,6 +535,19 @@ export async function getCompanyDetail(
          FROM catalog_audit_log
          WHERE entity_key = ?
          ORDER BY created_at DESC LIMIT 25`,
+      )
+      .bind(name)
+      .all(),
+    db
+      .prepare(
+        `SELECT id, contact_id, provider, status, input_name, input_title,
+                input_email, input_linkedin_url, input_company_domain,
+                result_name, result_title, result_email,
+                result_email_status, result_linkedin_url, credits_used,
+                last_error, created_at, updated_at, completed_at
+         FROM contact_enrichment_jobs
+         WHERE source_name = ?
+         ORDER BY created_at DESC LIMIT 50`,
       )
       .bind(name)
       .all(),
@@ -535,6 +564,99 @@ export async function getCompanyDetail(
     ],
     secondaryContacts: secondaryContacts.results as Record<string, unknown>[],
     auditLog: auditLog.results as Record<string, unknown>[],
+    enrichmentJobs: enrichmentJobs.results as Record<string, unknown>[],
+    enrichmentProviders: enrichmentProviderAvailability(env),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Employer discovery directory
+// ---------------------------------------------------------------------------
+
+export interface EmployerDirectoryRow {
+  key: string;
+  displayName: string;
+  sourceType: "company" | "watchlist";
+  provider: string | null;
+  sectors: string[];
+  monitoring: boolean;
+  archived: boolean;
+}
+
+export interface EmployerDirectoryData {
+  sectors: string[];
+  rows: EmployerDirectoryRow[];
+  selectedSector: string | null;
+  search: string;
+}
+
+export async function getEmployerDirectory(
+  env: DashboardEnv,
+  selectedSector: string | null,
+  search: string,
+): Promise<EmployerDirectoryData> {
+  const sectorRows = await env.DB.prepare(
+    `SELECT DISTINCT sector FROM employer_directory_sectors
+     ORDER BY sector COLLATE NOCASE`,
+  ).all<{ sector: string }>();
+  const sectors = sectorRows.results.map((row) => row.sector);
+  const sector = selectedSector && sectors.includes(selectedSector)
+    ? selectedSector
+    : null;
+  const normalizedSearch = search.trim().slice(0, 120);
+  const clauses = ["d.enabled = 1"];
+  const binds: unknown[] = [];
+  if (sector) {
+    clauses.push(
+      `EXISTS (
+         SELECT 1 FROM employer_directory_sectors selected
+         WHERE selected.directory_key = d.directory_key
+           AND selected.sector = ? COLLATE NOCASE
+       )`,
+    );
+    binds.push(sector);
+  }
+  if (normalizedSearch) {
+    clauses.push("d.display_name LIKE ? ESCAPE '\\'");
+    binds.push(`%${normalizedSearch.replace(/[\\%_]/g, "\\$&")}%`);
+  }
+  const rows = await env.DB.prepare(
+    `SELECT d.directory_key, d.display_name, d.source_type, d.provider,
+            GROUP_CONCAT(s.sector, '||') AS sectors,
+            CASE WHEN c.name IS NOT NULL OR w.name IS NOT NULL THEN 1 ELSE 0 END AS monitoring,
+            CASE
+              WHEN c.name IS NOT NULL THEN c.archived_at
+              WHEN w.name IS NOT NULL THEN w.archived_at
+              ELSE NULL
+            END AS archived_at
+     FROM employer_directory d
+     LEFT JOIN employer_directory_sectors s
+       ON s.directory_key = d.directory_key
+     LEFT JOIN companies c
+       ON d.source_type = 'company'
+      AND c.display_name = d.display_name COLLATE NOCASE
+     LEFT JOIN watchlist_pages w
+       ON d.source_type = 'watchlist'
+      AND w.display_name = d.display_name COLLATE NOCASE
+     WHERE ${clauses.join(" AND ")}
+     GROUP BY d.directory_key
+     ORDER BY d.display_name COLLATE NOCASE`,
+  )
+    .bind(...binds)
+    .all<Record<string, unknown>>();
+  return {
+    sectors,
+    selectedSector: sector,
+    search: normalizedSearch,
+    rows: rows.results.map((row) => ({
+      key: String(row.directory_key),
+      displayName: String(row.display_name),
+      sourceType: row.source_type === "watchlist" ? "watchlist" : "company",
+      provider: (row.provider as string) ?? null,
+      sectors: String(row.sectors ?? "").split("||").filter(Boolean),
+      monitoring: Number(row.monitoring) === 1 && row.archived_at === null,
+      archived: Number(row.monitoring) === 1 && row.archived_at !== null,
+    })),
   };
 }
 
@@ -831,6 +953,11 @@ export async function getSettings(env: DashboardEnv): Promise<SettingsData> {
       FAILURE_RETRY_MINUTES: env.FAILURE_RETRY_MINUTES ?? null,
       PUBLIC_BASE_URL: env.PUBLIC_BASE_URL ?? null,
       GMAIL_SENDER_EMAIL: env.GMAIL_SENDER_EMAIL ?? null,
+      CONTACT_ENRICHMENT_MAX_PER_INVOCATION:
+        env.CONTACT_ENRICHMENT_MAX_PER_INVOCATION ?? null,
+      CONTACT_ENRICHMENT_DAILY_LIMIT:
+        env.CONTACT_ENRICHMENT_DAILY_LIMIT ?? null,
+      STARTER_CATALOG_MODE: env.STARTER_CATALOG_MODE ?? null,
     },
     outreachEnabled: env.OUTREACH_ENABLED === "true",
     secrets: [

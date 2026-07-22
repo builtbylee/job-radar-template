@@ -55,6 +55,8 @@ import {
   observationDecision,
 } from "./reliability";
 import { handleDashboardRequest } from "./dashboard/handler";
+import { processContactEnrichmentJobs } from "./contact-enrichment";
+import { synchronizeEmployerDirectory } from "./employer-directory";
 
 type RuntimeEnv = Env & OutreachEnv & {
   readonly TELEGRAM_BOT_TOKEN: string;
@@ -64,6 +66,9 @@ type RuntimeEnv = Env & OutreachEnv & {
   readonly BETTERCONTACT_API_KEY: string;
   readonly FULLENRICH_API_KEY: string;
   readonly ENRICHMENT_BENCHMARK_MAX_PER_INVOCATION: string;
+  readonly CONTACT_ENRICHMENT_MAX_PER_INVOCATION: string;
+  readonly CONTACT_ENRICHMENT_DAILY_LIMIT: string;
+  readonly STARTER_CATALOG_MODE: string;
 };
 
 interface CompanyRow {
@@ -350,12 +355,14 @@ export async function synchronizeCatalog(
   env: RuntimeEnv,
   now: number,
 ): Promise<void> {
+  const mode = env.STARTER_CATALOG_MODE === "directory" ? "directory" : "all";
+  const synchronizationVersion = `${CATALOG_VERSION}|${mode}`;
   const version = await env.DB.prepare(
     "SELECT value FROM settings WHERE key = ?",
   )
     .bind("catalog_version")
     .first<string>("value");
-  if (version === CATALOG_VERSION) {
+  if (version === synchronizationVersion) {
     return;
   }
 
@@ -364,7 +371,9 @@ export async function synchronizeCatalog(
   const companiesPerInvocation = positiveInteger(
     env.MAX_COMPANIES_PER_INVOCATION,
   );
-  for (const [index, company] of staggerCompanies(COMPANIES).entries()) {
+  for (const [index, company] of (mode === "all"
+    ? staggerCompanies(COMPANIES)
+    : []).entries()) {
     statements.push(
       env.DB.prepare(
         `INSERT INTO companies (
@@ -426,27 +435,30 @@ export async function synchronizeCatalog(
     );
   }
 
-  statements.push(
-    env.DB.prepare(
+  if (mode === "all") {
+    statements.push(env.DB.prepare(
       `UPDATE companies
        SET enabled = 0, archived_at = COALESCE(archived_at, ?),
            updated_at = ?, revision = revision + 1
        WHERE source_origin = 'seed' AND dashboard_managed = 0
          AND COALESCE(seed_version, '') <> ?`,
-    ).bind(now, now, CATALOG_VERSION),
+    ).bind(now, now, CATALOG_VERSION));
+  }
+  statements.push(
     env.DB.prepare(
       `INSERT INTO settings (key, value, updated_at)
        VALUES (?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET
          value = excluded.value,
          updated_at = excluded.updated_at`,
-    ).bind("catalog_version", CATALOG_VERSION, now),
+    ).bind("catalog_version", synchronizationVersion, now),
   );
 
   await env.DB.batch(statements);
   log("info", "catalog_synchronized", {
     version: CATALOG_VERSION,
-    companies: COMPANIES.length,
+    companies: mode === "all" ? COMPANIES.length : 0,
+    mode,
   });
 }
 
@@ -454,17 +466,21 @@ export async function synchronizeWatchlist(
   env: RuntimeEnv,
   now: number,
 ): Promise<void> {
+  const mode = env.STARTER_CATALOG_MODE === "directory" ? "directory" : "all";
+  const synchronizationVersion = `${WATCHLIST_VERSION}|${mode}`;
   const version = await env.DB.prepare(
     "SELECT value FROM settings WHERE key = ?",
   )
     .bind("watchlist_version")
     .first<string>("value");
-  if (version === WATCHLIST_VERSION) {
+  if (version === synchronizationVersion) {
     return;
   }
 
   const statements: D1PreparedStatement[] = [];
-  for (const [index, company] of WATCHLIST_COMPANIES.entries()) {
+  for (const [index, company] of (mode === "all"
+    ? WATCHLIST_COMPANIES
+    : []).entries()) {
     statements.push(
       env.DB.prepare(
         `INSERT INTO watchlist_pages (
@@ -500,26 +516,29 @@ export async function synchronizeWatchlist(
       ),
     );
   }
-  statements.push(
-    env.DB.prepare(
+  if (mode === "all") {
+    statements.push(env.DB.prepare(
       `UPDATE watchlist_pages
        SET enabled = 0, archived_at = COALESCE(archived_at, ?),
            updated_at = ?, revision = revision + 1
        WHERE source_origin = 'seed' AND dashboard_managed = 0
          AND COALESCE(seed_version, '') <> ?`,
-    ).bind(now, now, WATCHLIST_VERSION),
+    ).bind(now, now, WATCHLIST_VERSION));
+  }
+  statements.push(
     env.DB.prepare(
       `INSERT INTO settings (key, value, updated_at)
        VALUES (?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET
          value = excluded.value,
          updated_at = excluded.updated_at`,
-    ).bind("watchlist_version", WATCHLIST_VERSION, now),
+    ).bind("watchlist_version", synchronizationVersion, now),
   );
   await env.DB.batch(statements);
   log("info", "watchlist_synchronized", {
     version: WATCHLIST_VERSION,
-    companies: WATCHLIST_COMPANIES.length,
+    companies: mode === "all" ? WATCHLIST_COMPANIES.length : 0,
+    mode,
   });
 }
 
@@ -1420,6 +1439,7 @@ export async function runScheduled(
   try {
     await synchronizeCatalog(env, scheduledTime);
     await synchronizeWatchlist(env, scheduledTime);
+    await synchronizeEmployerDirectory(env, scheduledTime);
     const targetLocations = await ensureTargetLocations(env, scheduledTime);
     await synchronizeContactVerificationQueue(env, scheduledTime);
     await synchronizeLushaFirstRound(env, scheduledTime);
@@ -1533,6 +1553,17 @@ export async function runScheduled(
         error: errorMessage(error),
       });
     }
+    let contactEnrichmentProcessed = 0;
+    try {
+      contactEnrichmentProcessed = await processContactEnrichmentJobs(
+        env,
+        scheduledTime,
+      );
+    } catch (error) {
+      log("error", "contact_enrichment_processing_failed", {
+        error: errorMessage(error),
+      });
+    }
 
     const details = {
       companiesChecked,
@@ -1550,6 +1581,7 @@ export async function runScheduled(
       hunterVerificationsProcessed,
       lushaIdentitiesProcessed,
       enrichmentBenchmarkProcessed,
+      contactEnrichmentProcessed,
     };
     log("info", companiesChecked === 0 ? "no_company_due" : "scheduled_batch_completed", details);
     await finishRun(

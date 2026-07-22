@@ -17,6 +17,7 @@ import {
   getIncidents,
   getOutreach,
   getSettings,
+  getEmployerDirectory,
   clampLimit,
   clampOffset,
 } from "./queries";
@@ -37,6 +38,8 @@ import {
   renderNewCompany,
   catalogEditorScript,
   settingsScript,
+  renderEmployerDirectory,
+  employerDirectoryScript,
 } from "./pages";
 
 function htmlResponse(
@@ -132,6 +135,23 @@ export async function handleDashboardRequest(
           meta: `${rows.length} employers`,
           body: renderCompanies(rows),
           extraScript: companiesScript,
+        }),
+      );
+    }
+    if (path === "/dashboard/discover") {
+      const data = await getEmployerDirectory(
+        env,
+        url.searchParams.get("sector"),
+        url.searchParams.get("q") ?? "",
+      );
+      return pageResponse(
+        dashboardShell({
+          title: "Discover employers",
+          active: "discover",
+          eyebrow: "Directory",
+          meta: `${data.rows.length} employers`,
+          body: renderEmployerDirectory(data),
+          extraScript: employerDirectoryScript,
         }),
       );
     }

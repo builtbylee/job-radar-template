@@ -17,6 +17,8 @@ recruiting leadership vacancies and alerting through Telegram.
 - Seed synchronization must not overwrite dashboard-managed catalog rows.
 - Template target locations seed London only. Additional locations belong in
   dashboard Settings, not hardcoded personal defaults.
+- Template starter employers are directory entries by default. Do not make all
+  feeds active unless `STARTER_CATALOG_MODE=all` is an explicit operator choice.
 
 ## Validation
 
@@ -32,6 +34,12 @@ notification changes also require runtime canaries.
 
 ## Recently completed
 
+- 2026-07-22: Added an optional provider-neutral contact enrichment queue for
+  Hunter, Wiza, Lusha, BetterContact, and FullEnrich. Requests require explicit
+  confirmation, obey spend and retry limits, never block alerts, and quarantine
+  results until identity review and optimistic-revision acceptance. Added a
+  sector-filtered Discover page that can add known starter feeds without ATS
+  configuration.
 - 2026-07-20: Made each new match produce one complete initial Telegram alert.
   Verified contacts include the email and pre-created draft review link;
   contacts without a send-safe email remain contact-only; roles without a
