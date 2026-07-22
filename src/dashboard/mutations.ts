@@ -29,6 +29,7 @@ interface ContactInput {
   title: string | null;
   email: string | null;
   emailStatus: ContactEmailStatus | null;
+  linkedInUrl: string | null;
 }
 
 interface CompanyInput {
@@ -38,6 +39,7 @@ interface CompanyInput {
   identifier: string | null;
   careersUrl: string | null;
   watchlistUrl: string | null;
+  companyDomain: string | null;
   contact: ContactInput;
   alertExisting: boolean;
   revision: number | null;
@@ -146,7 +148,40 @@ function contactInput(value: unknown): ContactInput {
       400,
     );
   }
-  return { name, title, email, emailStatus };
+  const linkedInRaw = mutationValue(raw.linkedInUrl, "Contact LinkedIn URL", 1000);
+  const linkedInUrl = linkedInRaw
+    ? validatePublicHttpsUrl(linkedInRaw, "Contact LinkedIn URL")
+    : null;
+  if (
+    linkedInUrl &&
+    !["linkedin.com", "www.linkedin.com"].includes(
+      new URL(linkedInUrl).hostname.toLowerCase(),
+    )
+  ) {
+    throw new CatalogMutationError(
+      "Contact LinkedIn URL must use linkedin.com",
+      400,
+    );
+  }
+  return { name, title, email, emailStatus, linkedInUrl };
+}
+
+function companyDomainValue(value: unknown): string | null {
+  const raw = mutationValue(value, "Company email domain", 253);
+  if (!raw) return null;
+  const normalized = raw
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/^www\./, "")
+    .replace(/\/$/, "");
+  if (normalized.includes("/") || normalized.includes("@")) {
+    throw new CatalogMutationError(
+      "Company email domain must be a hostname such as example.com",
+      400,
+    );
+  }
+  validatePublicHostname(normalized);
+  return normalized;
 }
 
 function providerValue(value: unknown): Provider {
@@ -292,6 +327,7 @@ function parseCompanyInput(
         ? validatePublicHttpsUrl(careersUrlRaw, "Careers URL", blockedHosts)
         : null,
       watchlistUrl: null,
+      companyDomain: companyDomainValue(raw.companyDomain),
       contact: contactInput(raw.contact),
       alertExisting: booleanValue(raw.alertExisting, false),
       revision,
@@ -315,6 +351,7 @@ function parseCompanyInput(
       "Career page URL",
       blockedHosts,
     ),
+    companyDomain: companyDomainValue(raw.companyDomain),
     contact: contactInput(raw.contact),
     alertExisting: false,
     revision,
@@ -594,7 +631,9 @@ function snapshotCompany(
       title: row.contact_title ?? null,
       email: row.contact_email ?? null,
       emailStatus: row.contact_email_status ?? null,
+      linkedInUrl: row.contact_linkedin_url ?? null,
     },
+    companyDomain: row.company_domain ?? null,
     enabled: Number(row.enabled) === 1,
     archivedAt: row.archived_at ?? null,
     revision: Number(row.revision),
@@ -608,6 +647,7 @@ async function sourceRow(
   const company = await env.DB.prepare(
     `SELECT name, display_name, provider, identifier, careers_url,
             contact_name, contact_title, contact_email, contact_email_status,
+            contact_linkedin_url, company_domain,
             enabled, archived_at, revision
      FROM companies WHERE name = ?`,
   )
@@ -616,7 +656,8 @@ async function sourceRow(
   if (company) return { kind: "feed", row: company };
   const watchlist = await env.DB.prepare(
     `SELECT name, display_name, url, contact_name, contact_title, contact_email,
-            contact_email_status, enabled, archived_at, revision
+            contact_email_status, contact_linkedin_url, company_domain,
+            enabled, archived_at, revision
      FROM watchlist_pages WHERE name = ?`,
   )
     .bind(key)
@@ -698,6 +739,7 @@ export async function createCatalogSource(
     careersUrl: input.careersUrl,
     watchlistUrl: input.watchlistUrl,
     contact: input.contact,
+    companyDomain: input.companyDomain,
     enabled: true,
     archivedAt: null,
     revision: 1,
@@ -709,9 +751,10 @@ export async function createCatalogSource(
         `INSERT INTO companies (
            name, display_name, provider, identifier, careers_url,
            contact_name, contact_title, contact_email, contact_email_status,
+           contact_linkedin_url, company_domain,
            enabled, next_check_at, source_origin, dashboard_managed,
            revision, created_at, updated_at, updated_by
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'dashboard', 1, 1, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'dashboard', 1, 1, ?, ?, ?)`,
       ).bind(
         key,
         input.displayName,
@@ -722,6 +765,8 @@ export async function createCatalogSource(
         input.contact.title,
         input.contact.email,
         input.contact.emailStatus,
+        input.contact.linkedInUrl,
+        input.companyDomain,
         now,
         now,
         now,
@@ -738,9 +783,10 @@ export async function createCatalogSource(
       env.DB.prepare(
         `INSERT INTO watchlist_pages (
            name, display_name, url, contact_name, contact_title, contact_email,
-           contact_email_status, enabled, next_check_at, source_origin,
+           contact_email_status, contact_linkedin_url, company_domain,
+           enabled, next_check_at, source_origin,
            dashboard_managed, revision, created_at, updated_at, updated_by
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'dashboard', 1, 1, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'dashboard', 1, 1, ?, ?, ?)`,
       ).bind(
         key,
         input.displayName,
@@ -749,6 +795,8 @@ export async function createCatalogSource(
         input.contact.title,
         input.contact.email,
         input.contact.emailStatus,
+        input.contact.linkedInUrl,
+        input.companyDomain,
         now,
         now,
         now,
@@ -779,6 +827,114 @@ export async function createCatalogSource(
         ? validation?.matchingJobs.length ?? 0
         : 0,
   };
+}
+
+export async function addEmployerFromDirectory(
+  env: DashboardEnv,
+  actor: string,
+  directoryKey: string,
+): Promise<Record<string, unknown>> {
+  const entry = await env.DB.prepare(
+    `SELECT directory_key, display_name, source_type, provider, identifier,
+            careers_url, watchlist_url
+     FROM employer_directory
+     WHERE directory_key = ? AND enabled = 1`,
+  )
+    .bind(directoryKey)
+    .first<Record<string, unknown>>();
+  if (!entry) {
+    throw new CatalogMutationError("Directory employer not found", 404);
+  }
+  const sourceType = entry.source_type === "watchlist" ? "watchlist" : "company";
+  const table = sourceType === "company" ? "companies" : "watchlist_pages";
+  const existing = await env.DB.prepare(
+    `SELECT name, archived_at, revision FROM ${table}
+     WHERE display_name = ? COLLATE NOCASE LIMIT 1`,
+  )
+    .bind(entry.display_name)
+    .first<Record<string, unknown>>();
+  const now = Date.now();
+  if (existing) {
+    if (existing.archived_at === null) {
+      return { ok: true, key: String(existing.name), alreadyMonitoring: true };
+    }
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE ${table}
+         SET archived_at = NULL, enabled = 1, next_check_at = ?,
+             revision = revision + 1, updated_at = ?, updated_by = ?
+         WHERE name = ?`,
+      ).bind(now, now, actorLabel(actor), existing.name),
+      auditStatement(
+        env,
+        actor,
+        "directory_restore",
+        sourceType,
+        String(existing.name),
+        { archivedAt: existing.archived_at },
+        { archivedAt: null, directoryKey },
+        now,
+      ),
+    ]);
+    return { ok: true, key: String(existing.name), restored: true };
+  }
+
+  const key = directoryKey.slice(directoryKey.indexOf(":") + 1);
+  if (sourceType === "company") {
+    if (!entry.provider || !entry.identifier) {
+      throw new CatalogMutationError("Directory feed is incomplete", 409);
+    }
+    await env.DB.prepare(
+      `INSERT INTO companies (
+         name, display_name, provider, identifier, careers_url, enabled,
+         next_check_at, source_origin, dashboard_managed, revision,
+         created_at, updated_at, updated_by
+       ) VALUES (?, ?, ?, ?, ?, 1, ?, 'dashboard', 1, 1, ?, ?, ?)`,
+    )
+      .bind(
+        key,
+        entry.display_name,
+        entry.provider,
+        entry.identifier,
+        entry.careers_url ?? null,
+        now,
+        now,
+        now,
+        actorLabel(actor),
+      )
+      .run();
+  } else {
+    if (!entry.watchlist_url) {
+      throw new CatalogMutationError("Directory watchlist is incomplete", 409);
+    }
+    await env.DB.prepare(
+      `INSERT INTO watchlist_pages (
+         name, display_name, url, enabled, next_check_at, source_origin,
+         dashboard_managed, revision, created_at, updated_at, updated_by
+       ) VALUES (?, ?, ?, 1, ?, 'dashboard', 1, 1, ?, ?, ?)`,
+    )
+      .bind(
+        key,
+        entry.display_name,
+        entry.watchlist_url,
+        now,
+        now,
+        now,
+        actorLabel(actor),
+      )
+      .run();
+  }
+  await auditStatement(
+    env,
+    actor,
+    "directory_add",
+    sourceType,
+    key,
+    null,
+    { directoryKey, displayName: entry.display_name },
+    now,
+  ).run();
+  return { ok: true, key, created: true };
 }
 
 export async function updateCatalogSource(
@@ -827,6 +983,7 @@ export async function updateCatalogSource(
     careersUrl: input.careersUrl,
     watchlistUrl: input.watchlistUrl,
     contact: input.contact,
+    companyDomain: input.companyDomain,
     revision: (input.revision as number) + 1,
   };
   const update =
@@ -835,7 +992,8 @@ export async function updateCatalogSource(
           `UPDATE companies
            SET display_name = ?, provider = ?, identifier = ?, careers_url = ?,
                contact_name = ?, contact_title = ?, contact_email = ?,
-               contact_email_status = ?, dashboard_managed = 1,
+               contact_email_status = ?, contact_linkedin_url = ?,
+               company_domain = ?, dashboard_managed = 1,
                revision = revision + 1, updated_at = ?, updated_by = ?,
                consecutive_failures = CASE WHEN ? = 1 THEN 0 ELSE consecutive_failures END,
                last_error = CASE WHEN ? = 1 THEN NULL ELSE last_error END,
@@ -854,6 +1012,8 @@ export async function updateCatalogSource(
           input.contact.title,
           input.contact.email,
           input.contact.emailStatus,
+          input.contact.linkedInUrl,
+          input.companyDomain,
           now,
           actorLabel(actor),
           sourceChanged ? 1 : 0,
@@ -871,6 +1031,7 @@ export async function updateCatalogSource(
           `UPDATE watchlist_pages
            SET display_name = ?, url = ?, contact_name = ?, contact_title = ?,
                contact_email = ?, contact_email_status = ?,
+               contact_linkedin_url = ?, company_domain = ?,
                dashboard_managed = 1, revision = revision + 1,
                updated_at = ?, updated_by = ?,
                content_hash = CASE WHEN ? = 1 THEN NULL ELSE content_hash END,
@@ -889,6 +1050,8 @@ export async function updateCatalogSource(
           input.contact.title,
           input.contact.email,
           input.contact.emailStatus,
+          input.contact.linkedInUrl,
+          input.companyDomain,
           now,
           actorLabel(actor),
           sourceChanged ? 1 : 0,
@@ -1113,8 +1276,9 @@ export async function createSecondaryContact(
     env.DB.prepare(
       `INSERT INTO secondary_contacts (
          source_type, source_name, contact_name, contact_title, contact_email,
-         contact_email_status, revision, created_at, updated_at, updated_by
-       ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+         contact_email_status, contact_linkedin_url, revision, created_at,
+         updated_at, updated_by
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
     ).bind(
       source.kind === "feed" ? "company" : "watchlist",
       key,
@@ -1122,6 +1286,7 @@ export async function createSecondaryContact(
       input.title,
       input.email,
       input.emailStatus,
+      input.linkedInUrl,
       now,
       now,
       actorLabel(actor),
@@ -1148,7 +1313,8 @@ async function secondaryContactRow(
 ): Promise<Record<string, unknown> | null> {
   return env.DB.prepare(
     `SELECT id, source_type, source_name, contact_name, contact_title,
-            contact_email, contact_email_status, archived_at, revision
+            contact_email, contact_email_status, contact_linkedin_url,
+            archived_at, revision
      FROM secondary_contacts
      WHERE id = ? AND source_name = ?`,
   )
@@ -1188,13 +1354,15 @@ export async function updateSecondaryContact(
     contact_title: input.title,
     contact_email: input.email,
     contact_email_status: input.emailStatus,
+    contact_linkedin_url: input.linkedInUrl,
     revision: (input.revision as number) + 1,
   };
   const results = await env.DB.batch([
     env.DB.prepare(
       `UPDATE secondary_contacts
        SET contact_name = ?, contact_title = ?, contact_email = ?,
-           contact_email_status = ?, revision = revision + 1,
+           contact_email_status = ?, contact_linkedin_url = ?,
+           revision = revision + 1,
            updated_at = ?, updated_by = ?
        WHERE id = ? AND source_name = ? AND revision = ?`,
     ).bind(
@@ -1202,6 +1370,7 @@ export async function updateSecondaryContact(
       input.title,
       input.email,
       input.emailStatus,
+      input.linkedInUrl,
       now,
       actorLabel(actor),
       id,

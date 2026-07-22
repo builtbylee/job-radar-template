@@ -15,7 +15,14 @@ import {
   updateSecondaryContact,
   validateCatalogSource,
   replaceTargetLocations,
+  addEmployerFromDirectory,
 } from "./mutations";
+import {
+  acceptContactEnrichment,
+  ContactEnrichmentError,
+  enqueueContactEnrichment,
+  rejectContactEnrichment,
+} from "../contact-enrichment";
 import {
   getOverview,
   getCompanies,
@@ -28,6 +35,7 @@ import {
   getSettings,
   clampLimit,
   clampOffset,
+  getEmployerDirectory,
 } from "./queries";
 
 function json(
@@ -116,6 +124,16 @@ export async function handleDashboardApi(
 
       if (
         segments.length === 2 &&
+        segments[1] === "enrichment" &&
+        request.method === "POST"
+      ) {
+        return json(
+          await enqueueContactEnrichment(request, env, key),
+          201,
+        );
+      }
+      if (
+        segments.length === 2 &&
         segments[1] === "archive" &&
         request.method === "POST"
       ) {
@@ -163,6 +181,39 @@ export async function handleDashboardApi(
       }
       return json({ error: "not found" }, 404);
     }
+    if (path === "/dashboard/api/directory") {
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
+      return json(
+        await getEmployerDirectory(
+          env,
+          url.searchParams.get("sector"),
+          url.searchParams.get("q") ?? "",
+        ),
+      );
+    }
+    if (path.startsWith("/dashboard/api/directory/")) {
+      const suffix = path.slice("/dashboard/api/directory/".length);
+      const segments = suffix.split("/").map((segment) => decodeURIComponent(segment));
+      if (segments.length === 2 && segments[1] === "add" && request.method === "POST") {
+        return json(await addEmployerFromDirectory(env, actor, segments[0] ?? ""), 201);
+      }
+      return json({ error: "not found" }, 404);
+    }
+    if (path.startsWith("/dashboard/api/enrichment/")) {
+      const suffix = path.slice("/dashboard/api/enrichment/".length);
+      const segments = suffix.split("/").map((segment) => decodeURIComponent(segment));
+      const id = Number.parseInt(segments[0] ?? "", 10);
+      if (!Number.isSafeInteger(id) || id < 1) {
+        return json({ error: "invalid enrichment request" }, 400);
+      }
+      if (segments.length === 2 && segments[1] === "accept" && request.method === "POST") {
+        return json(await acceptContactEnrichment(env, id, actor));
+      }
+      if (segments.length === 2 && segments[1] === "reject" && request.method === "POST") {
+        return json(await rejectContactEnrichment(env, id, actor));
+      }
+      return json({ error: "not found" }, 404);
+    }
     if (path === "/dashboard/api/jobs") {
       if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
       return json(await getJobs(env, parseJobsQuery(url.searchParams)));
@@ -199,6 +250,9 @@ export async function handleDashboardApi(
     return json({ error: "not found" }, 404);
   } catch (error) {
     if (error instanceof CatalogMutationError) {
+      return json({ error: error.message }, error.status);
+    }
+    if (error instanceof ContactEnrichmentError) {
       return json({ error: error.message }, error.status);
     }
     console.error(

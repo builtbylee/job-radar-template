@@ -1,6 +1,25 @@
 # Job Radar technical manual
 
-Version 1.4.0 — 20 July 2026
+Version 1.5.0 — 22 July 2026
+
+Migration `0019_contact_enrichment_and_directory.sql` adds a provider-neutral,
+review-gated contact enrichment queue and a sector-indexed employer directory.
+Hunter, Wiza, Lusha, BetterContact, and FullEnrich are optional bring-your-own-
+key adapters. Requests are explicitly initiated from an employer page, subject
+to per-invocation and daily submission limits, processed outside alert delivery,
+and stored as quarantined results until the administrator accepts or rejects
+them. No adapter requests phone data or persists raw provider responses.
+
+Dashboard → Discover reads a versioned directory derived from the starter feed
+and watchlist catalog. A user can filter by sector and add or restore an
+employer without knowing its ATS slug. The normal dashboard ownership ratchet
+then protects that employer from later seed synchronization.
+
+The reusable template sets `STARTER_CATALOG_MODE=directory`, so the starter
+catalog is a discovery source rather than an automatically enabled target
+list. `all` retains the legacy behavior. Switching to directory mode does not
+archive existing monitored rows; switching to all enables the full starter
+catalog on the next synchronization.
 
 Each matching role produces one complete initial Telegram alert. A role with
 no contact contains job details only. A role with a contact but no send-safe
@@ -111,6 +130,12 @@ The dashboard additionally requires:
 Optional outreach and enrichment bindings are documented in the source and
 surface as configured/not configured in dashboard Settings.
 
+Optional enrichment controls are
+`CONTACT_ENRICHMENT_MAX_PER_INVOCATION` (default `1`) and
+`CONTACT_ENRICHMENT_DAILY_LIMIT` (default `10` new submissions per UTC day).
+API keys are Worker secrets named `HUNTER_API_KEY`, `WIZA_API_KEY`,
+`LUSHA_API_KEY`, `BETTERCONTACT_API_KEY`, and `FULLENRICH_API_KEY`.
+
 The public template intentionally excludes real contacts. Use
 `contacts.example.csv` and `docs/CONTACT_ENRICHMENT.md` as workflow examples,
 then add verified contacts privately through the dashboard.
@@ -150,3 +175,7 @@ then add verified contacts privately through the dashboard.
   runtime-derived values, and documented optional secrets and SSRF boundaries.
 - **1.3.0:** Clarified Overview dashboard metrics by separating rolling coverage
   from the latest one-minute cron slice.
+- **1.4.0:** Delivered complete Telegram alerts immediately and preserved the
+  existing dashboard design while clarifying operational metrics.
+- **1.5.0:** Added review-gated, budget-capped contact enrichment and a
+  sector-filtered employer directory for low-friction catalog setup.

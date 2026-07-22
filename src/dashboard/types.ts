@@ -17,6 +17,9 @@ export interface DashboardEnv {
   readonly FAILURE_RETRY_MINUTES?: string;
   readonly PUBLIC_BASE_URL?: string;
   readonly GMAIL_SENDER_EMAIL?: string;
+  readonly CONTACT_ENRICHMENT_MAX_PER_INVOCATION?: string;
+  readonly CONTACT_ENRICHMENT_DAILY_LIMIT?: string;
+  readonly STARTER_CATALOG_MODE?: string;
   // Secret bindings — presence only is ever inspected, never the value.
   readonly TELEGRAM_BOT_TOKEN?: string;
   readonly TELEGRAM_CHAT_ID?: string;

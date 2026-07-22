@@ -70,6 +70,8 @@ describe("HTML escaping", () => {
         contactTitle: null,
         contactEmail: null,
         contactEmailStatus: null,
+        contactLinkedInUrl: null,
+        companyDomain: null,
         contactSource: "d1",
         isExecutiveFallback: false,
         archivedAt: null,
