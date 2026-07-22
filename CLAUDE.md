@@ -34,6 +34,11 @@ notification changes also require runtime canaries.
 
 ## Recently completed
 
+- 2026-07-22: Added optional PDL-backed company-name autocomplete and wider
+  sector discovery. Provider calls stay server-side; credit-bearing searches
+  require explicit confirmation, use normalized D1 caches and concurrency
+  claims, obey per-search/daily caps, and save unknown companies as inactive
+  candidates until a real career feed is validated.
 - 2026-07-22: Added an optional provider-neutral contact enrichment queue for
   Hunter, Wiza, Lusha, BetterContact, and FullEnrich. Requests require explicit
   confirmation, obey spend and retry limits, never block alerts, and quarantine

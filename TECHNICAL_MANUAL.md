@@ -1,6 +1,20 @@
 # Job Radar technical manual
 
-Version 1.5.0 — 22 July 2026
+Version 1.6.0 — 22 July 2026
+
+Migration `0020_company_discovery_provider.sql` adds normalized server-side
+company-discovery caches, inactive employer candidates, and daily provider
+usage accounting. The optional People Data Labs adapter provides free
+company-name autocomplete and explicitly confirmed, credit-bearing sector
+searches. Autocomplete is cached for 24 hours; sector results for seven days.
+Concurrent identical requests are claimed in D1 so they cannot spend credits
+twice, and an atomic daily reservation prevents the configured cap from being
+exceeded. API keys remain Worker secrets and raw provider responses are not
+stored.
+
+External company selections are saved with `needs_feed` status. They do not
+enter the active monitoring catalog until the administrator supplies a valid
+ATS or watchlist configuration through the existing add-company workflow.
 
 Migration `0019_contact_enrichment_and_directory.sql` adds a provider-neutral,
 review-gated contact enrichment queue and a sector-indexed employer directory.
@@ -130,6 +144,11 @@ The dashboard additionally requires:
 Optional outreach and enrichment bindings are documented in the source and
 surface as configured/not configured in dashboard Settings.
 
+Optional wider employer discovery uses the `PDL_API_KEY` Worker secret.
+`COMPANY_DISCOVERY_RESULT_LIMIT` defaults to `10` results/maximum credits per
+sector search and `COMPANY_DISCOVERY_DAILY_LIMIT` defaults to `20` credits per
+UTC day. The maintained directory and local autocomplete work without PDL.
+
 Optional enrichment controls are
 `CONTACT_ENRICHMENT_MAX_PER_INVOCATION` (default `1`) and
 `CONTACT_ENRICHMENT_DAILY_LIMIT` (default `10` new submissions per UTC day).
@@ -179,3 +198,6 @@ then add verified contacts privately through the dashboard.
   existing dashboard design while clarifying operational metrics.
 - **1.5.0:** Added review-gated, budget-capped contact enrichment and a
   sector-filtered employer directory for low-friction catalog setup.
+- **1.6.0:** Added optional PDL-backed company autocomplete and wider sector
+  discovery with normalized caching, explicit spend confirmation, concurrency
+  claims, daily limits, and inactive feed candidates.
