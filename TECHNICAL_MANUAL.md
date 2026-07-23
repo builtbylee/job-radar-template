@@ -1,6 +1,20 @@
 # Job Radar technical manual
 
-Version 1.6.0 — 22 July 2026
+Version 1.7.0 — 23 July 2026
+
+Migration `0021_reply_aware_followups.sql` adds channel-aware manual outreach
+tracking and a five-day, approval-gated follow-up state machine. Gmail outreach
+uses metadata-only message and thread lookups to detect genuine human replies;
+message bodies are not fetched or stored. Automatic replies and out-of-office
+messages are ignored. If no reply is found, one editable follow-up draft is
+shown in Dashboard → Outreach and linked from one Telegram notification.
+Follow-ups never auto-send, and ambiguous Gmail sends are reconciled by their
+deterministic Message-ID without resending.
+
+Dashboard → Jobs includes **Mark as contacted manually**. The action records
+the channel, date, optional note, cancels any unsent approval, and schedules
+the same five-day reminder. Manual channels do not claim automatic reply
+detection.
 
 Migration `0020_company_discovery_provider.sql` adds normalized server-side
 company-discovery caches, inactive employer candidates, and daily provider
@@ -201,3 +215,5 @@ then add verified contacts privately through the dashboard.
 - **1.6.0:** Added optional PDL-backed company autocomplete and wider sector
   discovery with normalized caching, explicit spend confirmation, concurrency
   claims, daily limits, and inactive feed candidates.
+- **1.7.0:** Added reply-aware, human-approved Gmail follow-ups and a dedicated
+  manual-contact action with channel/date/note tracking and five-day reminders.

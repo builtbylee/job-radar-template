@@ -724,6 +724,7 @@ export async function getEmployerDirectory(
 // ---------------------------------------------------------------------------
 
 export interface JobRow {
+  sourceCompany: string;
   company: string;
   jobId: string;
   title: string;
@@ -734,10 +735,13 @@ export interface JobRow {
   firstObservedAt: number;
   lastObservedAt: number;
   alertedAt: number | null;
+  contactMethod: string | null;
+  contactedManuallyAt: number | null;
 }
 
 function toJobRow(r: Record<string, unknown>): JobRow {
   return {
+    sourceCompany: String(r.source_company),
     company: String(r.company),
     jobId: String(r.job_id),
     title: String(r.title),
@@ -748,6 +752,8 @@ function toJobRow(r: Record<string, unknown>): JobRow {
     firstObservedAt: Number(r.first_observed_at),
     lastObservedAt: Number(r.last_observed_at),
     alertedAt: (r.alerted_at as number) ?? null,
+    contactMethod: (r.contact_method as string) ?? null,
+    contactedManuallyAt: (r.contacted_manually_at as number) ?? null,
   };
 }
 
@@ -790,35 +796,45 @@ export async function getJobs(
   const where: string[] = [];
   const binds: unknown[] = [];
   if (q.decision) {
-    where.push("decision = ?");
+    where.push("o.decision = ?");
     binds.push(q.decision);
   }
   if (q.company) {
-    where.push("company = ?");
+    where.push("o.company = ?");
     binds.push(q.company);
   }
   if (q.from !== null) {
-    where.push("last_observed_at >= ?");
+    where.push("o.last_observed_at >= ?");
     binds.push(q.from);
   }
   if (q.to !== null) {
-    where.push("last_observed_at <= ?");
+    where.push("o.last_observed_at <= ?");
     binds.push(q.to);
   }
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
   const [rows, count] = await Promise.all([
     env.DB.prepare(
       `SELECT COALESCE(c.display_name, o.company) AS company,
+              o.company AS source_company,
               o.job_id, o.title, o.location, o.url, o.decision, o.reason,
-              o.first_observed_at, o.last_observed_at, o.alerted_at
+              o.first_observed_at, o.last_observed_at, o.alerted_at,
+              oc.contact_method, oc.contacted_manually_at
        FROM job_observations AS o
        LEFT JOIN companies AS c ON c.name = o.company
+       LEFT JOIN outreach_cases AS oc
+         ON oc.company = o.company AND oc.job_id = o.job_id
        ${clause}
        ORDER BY o.last_observed_at DESC LIMIT ? OFFSET ?`,
     )
       .bind(...binds, q.limit, q.offset)
       .all(),
-    env.DB.prepare(`SELECT COUNT(*) AS v FROM job_observations ${clause}`)
+    env.DB.prepare(
+      `SELECT COUNT(*) AS v
+       FROM job_observations AS o
+       LEFT JOIN outreach_cases AS oc
+         ON oc.company = o.company AND oc.job_id = o.job_id
+       ${clause}`,
+    )
       .bind(...binds)
       .first(),
   ]);
@@ -962,7 +978,9 @@ export async function getOutreach(
     env.DB.prepare(
       `SELECT id, company, job_title, job_url, job_location, status,
               contact_name, contact_title, contact_email_status,
-              sent_at, rejected_at, last_error, updated_at
+              sent_at, rejected_at, last_error, updated_at,
+              contact_method, contacted_manually_at, follow_up_at,
+              follow_up_status, follow_up_draft_revision
        FROM outreach_cases ${clause} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
     )
       .bind(...binds, limit, offset)

@@ -39,8 +39,10 @@ import {
   handleOutreachRequest,
   outreachHealth,
   processBulkContactVerifications,
+  processDueFollowUps,
   processDueOutreach,
   prepareAlertOutreach,
+  reconcileFollowUpSendUnknown,
   synchronizeContactVerificationQueue,
   type PreparedAlertOutreach,
   type OutreachEnv,
@@ -1495,6 +1497,18 @@ export async function runScheduled(
       );
     } catch (error) {
       log("error", "outreach_processing_failed", {
+        error: errorMessage(error),
+      });
+    }
+    try {
+      await processDueFollowUps(
+        env,
+        (text) => sendTelegram(env, text),
+        scheduledTime,
+      );
+      await reconcileFollowUpSendUnknown(env, scheduledTime);
+    } catch (error) {
+      log("error", "outreach_follow_up_processing_failed", {
         error: errorMessage(error),
       });
     }

@@ -22,7 +22,7 @@ This starter includes:
   Data Labs, with server-side caching and hard credit caps
 - optional, review-gated contact enrichment through Hunter, Wiza, Lusha,
   BetterContact, or FullEnrich using your own provider account
-- optional, approval-gated Gmail outreach
+- optional, approval-gated Gmail outreach with reply-aware follow-up drafts
 - one-message alert composition that degrades cleanly from draft-ready contact,
   to contact-only, to job-only
 
@@ -122,7 +122,7 @@ Outreach is disabled by default. Job alerts work without Gmail, Wiza, Lusha,
 Hunter, BetterContact, or FullEnrich. Before enabling outreach:
 
 1. identify and verify the correct leader;
-2. configure Gmail OAuth secrets;
+2. configure Gmail OAuth secrets with `gmail.send` and `gmail.readonly` scopes;
 3. send a canary email to yourself;
 4. preserve the draft → human approval → send workflow; and
 5. change `OUTREACH_ENABLED` only after those checks pass.
@@ -135,6 +135,18 @@ FullEnrich. If a private catalog already contains a send-safe `valid` or
 `user_verified` email, the Worker prepares the approval-gated draft in D1 and
 includes its review link in the initial Telegram alert. Otherwise it sends the
 contact-only or job-only form immediately.
+
+Five days after a Gmail outreach email is sent, Job Radar checks only Gmail
+message metadata for a genuine human reply. If none is found, it creates one
+editable follow-up draft and surfaces it in Dashboard → Outreach and one
+Telegram review alert. Follow-ups are never sent automatically. Automatic
+replies and out-of-office messages do not suppress the reminder.
+
+Use **Mark as contacted manually** on Dashboard → Jobs for outreach sent
+outside Job Radar. Record the channel, date, and an optional note; Job Radar
+cancels any unsent draft and schedules the same five-day reminder. Because
+LinkedIn and external email activity is not connected to Gmail, log a reply or
+dismiss the reminder manually when appropriate.
 
 Optional secret names:
 

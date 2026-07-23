@@ -31,9 +31,11 @@ import {
 import {
   renderCompanyDetail,
   renderJobs,
+  jobsScript,
   renderContacts,
   renderReliability,
   renderOutreach,
+  outreachScript,
   renderSettings,
   renderNewCompany,
   catalogEditorScript,
@@ -209,6 +211,7 @@ export async function handleDashboardRequest(
           eyebrow: "Observations",
           meta: `${data.total} observations`,
           body: renderJobs(data, q, url),
+          extraScript: jobsScript,
         }),
       );
     }
@@ -239,7 +242,13 @@ export async function handleDashboardRequest(
         clampOffset(url.searchParams.get("offset")),
       );
       return pageResponse(
-        dashboardShell({ title: "Outreach", active: "outreach", eyebrow: "Workflow", body: renderOutreach(data) }),
+        dashboardShell({
+          title: "Outreach",
+          active: "outreach",
+          eyebrow: "Workflow",
+          body: renderOutreach(data),
+          extraScript: outreachScript,
+        }),
       );
     }
     if (path === "/dashboard/settings") {

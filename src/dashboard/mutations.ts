@@ -24,6 +24,124 @@ export class CatalogMutationError extends Error {
   }
 }
 
+const MANUAL_CONTACT_METHODS = new Set([
+  "email",
+  "linkedin",
+  "phone",
+  "other",
+]);
+
+export async function markJobContactedManually(
+  request: Request,
+  env: DashboardEnv,
+  actor: string,
+): Promise<{ ok: true; followUpAt: number }> {
+  const raw = objectBody(await request.json().catch(() => null));
+  const company = mutationValue(raw.company, "Company", 240, true);
+  const jobId = mutationValue(raw.jobId, "Job ID", 500, true);
+  const method = mutationValue(raw.method, "Contact method", 20, true);
+  const note = mutationValue(raw.note, "Note", 2_000);
+  const contactedAt = Number(raw.contactedAt);
+  if (!company || !jobId || !method || !MANUAL_CONTACT_METHODS.has(method)) {
+    throw new CatalogMutationError("Manual contact details are invalid", 400);
+  }
+  if (
+    !Number.isFinite(contactedAt) ||
+    contactedAt < Date.now() - 365 * 24 * 60 * 60_000 ||
+    contactedAt > Date.now() + 5 * 60_000
+  ) {
+    throw new CatalogMutationError("Contact date is invalid", 400);
+  }
+  const job = await env.DB.prepare(
+    `SELECT o.company, o.job_id, o.title, o.url, o.location,
+            c.contact_name, c.contact_title, c.contact_email,
+            c.contact_email_status, c.contact_linkedin_url
+     FROM job_observations AS o
+     LEFT JOIN companies AS c ON c.name = o.company
+     WHERE o.company = ? AND o.job_id = ?`,
+  )
+    .bind(company, jobId)
+    .first<Record<string, unknown>>();
+  if (!job) throw new CatalogMutationError("Job observation not found", 404);
+
+  const existing = await env.DB.prepare(
+    `SELECT id, status, contact_method, sent_at
+     FROM outreach_cases WHERE company = ? AND job_id = ?`,
+  )
+    .bind(company, jobId)
+    .first<{
+      id: number;
+      status: string;
+      contact_method: string | null;
+      sent_at: number | null;
+    }>();
+  if (
+    existing?.sent_at &&
+    existing.contact_method === "gmail"
+  ) {
+    throw new CatalogMutationError(
+      "This outreach was already sent through Job Radar.",
+      409,
+    );
+  }
+
+  const now = Date.now();
+  const followUpAt = contactedAt + 5 * 24 * 60 * 60_000;
+  if (existing) {
+    await env.DB.prepare(
+      `UPDATE outreach_cases
+       SET status = 'sent', contact_method = ?, contacted_manually_at = ?,
+           manual_contact_note = ?, sent_at = ?, follow_up_at = ?,
+           follow_up_done_at = NULL, follow_up_status = NULL,
+           follow_up_approval_token_hash = NULL, outcome = 'awaiting_reply',
+           approval_token_hash = NULL, updated_at = ?, last_error = NULL
+       WHERE id = ?`,
+    )
+      .bind(method, contactedAt, note, contactedAt, followUpAt, now, existing.id)
+      .run();
+  } else {
+    await env.DB.prepare(
+      `INSERT INTO outreach_cases (
+         company, job_id, job_title, job_url, job_location, status,
+         contact_name, contact_title, contact_email, contact_email_status,
+         contact_linkedin, research_attempts, next_action_at, sent_at,
+         contact_method, contacted_manually_at, manual_contact_note,
+         follow_up_at, outcome, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 'sent', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 'awaiting_reply', ?, ?)`,
+    )
+      .bind(
+        company,
+        jobId,
+        String(job.title),
+        String(job.url),
+        (job.location as string) ?? null,
+        (job.contact_name as string) ?? null,
+        (job.contact_title as string) ?? null,
+        (job.contact_email as string) ?? null,
+        (job.contact_email_status as string) ?? null,
+        (job.contact_linkedin_url as string) ?? null,
+        followUpAt,
+        contactedAt,
+        method,
+        contactedAt,
+        note,
+        followUpAt,
+        now,
+        now,
+      )
+      .run();
+  }
+  await env.DB.prepare(
+    `INSERT INTO outreach_follow_up_audit
+       (case_id, action, actor, channel, outcome, created_at)
+     SELECT id, 'manual_contact_logged', ?, ?, 'awaiting_reply', ?
+     FROM outreach_cases WHERE company = ? AND job_id = ?`,
+  )
+    .bind(actor, method, now, company, jobId)
+    .run();
+  return { ok: true, followUpAt };
+}
+
 interface ContactInput {
   name: string | null;
   title: string | null;

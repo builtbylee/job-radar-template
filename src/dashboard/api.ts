@@ -16,6 +16,7 @@ import {
   validateCatalogSource,
   replaceTargetLocations,
   addEmployerFromDirectory,
+  markJobContactedManually,
 } from "./mutations";
 import {
   acceptContactEnrichment,
@@ -45,6 +46,17 @@ import {
   searchCompaniesBySector,
   selectCompanyDiscoveryResult,
 } from "../company-discovery";
+import {
+  approveAndSendFollowUp,
+  getFollowUpDraftView,
+  rejectFollowUp,
+  updateFollowUpDraft,
+  type OutreachEnv,
+} from "../outreach";
+
+function outreachEnv(env: DashboardEnv): OutreachEnv {
+  return env as unknown as OutreachEnv;
+}
 
 function json(
   data: unknown,
@@ -278,6 +290,12 @@ export async function handleDashboardApi(
       if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
       return json(await getJobs(env, parseJobsQuery(url.searchParams)));
     }
+    if (
+      path === "/dashboard/api/jobs/manual-contact" &&
+      request.method === "POST"
+    ) {
+      return json(await markJobContactedManually(request, env, actor));
+    }
     if (path === "/dashboard/api/contacts") {
       if (request.method !== "GET") return json({ error: "method not allowed" }, 405);
       return json({ rows: await getContacts(env) });
@@ -296,6 +314,64 @@ export async function handleDashboardApi(
           clampOffset(url.searchParams.get("offset")),
         ),
       );
+    }
+    if (path.startsWith("/dashboard/api/outreach/follow-ups/")) {
+      const suffix = path.slice(
+        "/dashboard/api/outreach/follow-ups/".length,
+      );
+      const [idRaw, action] = suffix.split("/");
+      const id = Number.parseInt(idRaw ?? "", 10);
+      if (!Number.isSafeInteger(id) || id < 1) {
+        return json({ error: "invalid follow-up" }, 400);
+      }
+      if (action === "draft" && request.method === "GET") {
+        const view = await getFollowUpDraftView(outreachEnv(env), id);
+        return view ? json(view) : json({ error: "follow-up not found" }, 404);
+      }
+      const body = (await request.json().catch(() => null)) as
+        | Record<string, unknown>
+        | null;
+      if (!body || Array.isArray(body)) {
+        return json({ error: "request body must be an object" }, 400);
+      }
+      if (action === "draft" && request.method === "PUT") {
+        const subject = typeof body.subject === "string" ? body.subject : "";
+        const text = typeof body.text === "string" ? body.text : "";
+        const view = await updateFollowUpDraft(
+          outreachEnv(env),
+          id,
+          subject,
+          text,
+          actor,
+          Date.now(),
+        );
+        return view ? json(view) : json({ error: "follow-up is no longer editable" }, 409);
+      }
+      const revision = Number(body.revision);
+      if (!Number.isSafeInteger(revision) || revision < 1) {
+        return json({ error: "invalid draft revision" }, 400);
+      }
+      if (action === "approve" && request.method === "POST") {
+        const result = await approveAndSendFollowUp(outreachEnv(env), {
+          caseId: id,
+          expectedRevision: revision,
+          actor,
+          channel: "dashboard",
+          now: Date.now(),
+        });
+        return json(result, result.ok ? 200 : 409);
+      }
+      if (action === "reject" && request.method === "POST") {
+        const result = await rejectFollowUp(outreachEnv(env), {
+          caseId: id,
+          expectedRevision: revision,
+          actor,
+          channel: "dashboard",
+          now: Date.now(),
+        });
+        return json(result, result.ok ? 200 : 409);
+      }
+      return json({ error: "not found" }, 404);
     }
     if (path === "/dashboard/api/settings") {
       if (request.method !== "GET") return json({ error: "method not allowed" }, 405);

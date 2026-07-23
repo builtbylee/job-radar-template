@@ -34,6 +34,11 @@ notification changes also require runtime canaries.
 
 ## Recently completed
 
+- 2026-07-23: Added reply-aware, approval-gated follow-ups. Gmail checks are
+  metadata-only, genuine replies suppress the reminder, automatic replies do
+  not, and no follow-up can send without a fresh human approval. Added the
+  dedicated Jobs action for manually logged email, LinkedIn, phone, or other
+  outreach with a five-day reminder.
 - 2026-07-22: Added optional PDL-backed company-name autocomplete and wider
   sector discovery. Provider calls stay server-side; credit-bearing searches
   require explicit confirmation, use normalized D1 caches and concurrency

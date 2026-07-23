@@ -65,6 +65,43 @@ interface OutreachCaseRow {
   draft_html: string | null;
   approval_token_hash: string | null;
   approval_expires_at: number | null;
+  sent_at: number | null;
+  gmail_message_id: string | null;
+  contact_method: "gmail" | "email" | "linkedin" | "phone" | "other" | null;
+  contacted_manually_at: number | null;
+  manual_contact_note: string | null;
+  follow_up_at: number | null;
+  follow_up_done_at: number | null;
+  reply_received_at: number | null;
+  reply_note: string | null;
+  outcome: string | null;
+  follow_up_status:
+    | "checking"
+    | "awaiting_approval"
+    | "sending"
+    | "sent"
+    | "reply_detected"
+    | "rejected"
+    | "send_failed"
+    | "send_unknown"
+    | "cancelled"
+    | null;
+  follow_up_thread_id: string | null;
+  follow_up_reply_checked_at: number | null;
+  follow_up_draft_subject: string | null;
+  follow_up_draft_text: string | null;
+  follow_up_draft_html: string | null;
+  follow_up_approval_token_hash: string | null;
+  follow_up_approval_expires_at: number | null;
+  follow_up_draft_revision: number;
+  follow_up_outbound_message_id: string | null;
+  follow_up_gmail_message_id: string | null;
+  follow_up_send_attempted_at: number | null;
+  follow_up_sent_at: number | null;
+  follow_up_reconcile_attempts: number;
+  follow_up_reconcile_next_at: number | null;
+  follow_up_notified_at: number | null;
+  follow_up_last_error: string | null;
 }
 
 interface WizaContact {
@@ -136,6 +173,10 @@ const CREDIT_RETRY_DELAY_MS = 24 * 60 * 60_000;
 const POLL_DELAY_MS = 60_000;
 const CLAIM_DELAY_MS = 15 * 60_000;
 const APPROVAL_LIFETIME_MS = 14 * 24 * 60 * 60_000;
+const FOLLOW_UP_DELAY_MS = 5 * 24 * 60 * 60_000;
+const RECONCILE_RETRY_DELAY_MS = 2 * 60_000;
+const RECONCILE_MAX_BACKOFF_MS = 60 * 60_000;
+const MAX_RECONCILE_ATTEMPTS = 12;
 const TERMINAL_RESEARCH_ATTEMPTS = 3;
 const BULK_CLAIM_DELAY_MS = 15 * 60_000;
 
@@ -1612,6 +1653,749 @@ async function sendGmail(
   return messageId;
 }
 
+interface GmailMetadataMessage {
+  id: string;
+  threadId: string;
+  internalDate: number;
+  headers: Map<string, string>;
+}
+
+function gmailHeaders(value: unknown): Map<string, string> {
+  const headers = new Map<string, string>();
+  if (!Array.isArray(value)) return headers;
+  for (const raw of value) {
+    if (!isRecord(raw)) continue;
+    const name = stringValue(raw.name).toLowerCase();
+    if (name) headers.set(name, stringValue(raw.value));
+  }
+  return headers;
+}
+
+function gmailMetadataMessage(value: unknown): GmailMetadataMessage | null {
+  if (!isRecord(value)) return null;
+  const id = stringValue(value.id);
+  const threadId = stringValue(value.threadId);
+  const internalDate = Number(value.internalDate);
+  const payload = isRecord(value.payload) ? value.payload : null;
+  if (!id || !threadId || !Number.isFinite(internalDate) || !payload) return null;
+  return { id, threadId, internalDate, headers: gmailHeaders(payload.headers) };
+}
+
+function senderAddress(from: string): string {
+  const angle = from.match(/<([^<>]+)>/);
+  return (angle?.[1] ?? from).trim().toLowerCase();
+}
+
+function isAutomatedReply(message: GmailMetadataMessage): boolean {
+  const headers = message.headers;
+  const autoSubmitted = (headers.get("auto-submitted") ?? "").toLowerCase();
+  const precedence = (headers.get("precedence") ?? "").toLowerCase();
+  const subject = headers.get("subject") ?? "";
+  return (
+    (autoSubmitted !== "" && autoSubmitted !== "no") ||
+    headers.has("x-autoreply") ||
+    headers.has("x-autorespond") ||
+    /^(bulk|junk|list)$/i.test(precedence) ||
+    /\b(automatic reply|auto-?reply|out of office|vacation responder)\b/i.test(subject)
+  );
+}
+
+async function gmailOriginalAndReplies(
+  env: OutreachEnv,
+  gmailMessageId: string,
+): Promise<
+  | { ok: true; threadId: string; reply: GmailMetadataMessage | null }
+  | { ok: false; error: string }
+> {
+  try {
+    const accessToken = await gmailAccessToken(env);
+    const headers = { Authorization: `Bearer ${accessToken}` };
+    const originalUrl = new URL(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(gmailMessageId)}`,
+    );
+    originalUrl.searchParams.set("format", "metadata");
+    originalUrl.searchParams.append("metadataHeaders", "Message-ID");
+    const originalResponse = await fetch(originalUrl, {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!originalResponse.ok) {
+      return {
+        ok: false,
+        error: `Gmail message lookup failed with HTTP ${originalResponse.status}`,
+      };
+    }
+    const original = gmailMetadataMessage(
+      await originalResponse.json().catch(() => null),
+    );
+    if (!original) {
+      return { ok: false, error: "Gmail message metadata was incomplete" };
+    }
+
+    const threadUrl = new URL(
+      `https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(original.threadId)}`,
+    );
+    threadUrl.searchParams.set("format", "metadata");
+    for (const name of [
+      "From",
+      "Subject",
+      "Auto-Submitted",
+      "X-Autoreply",
+      "X-Autorespond",
+      "Precedence",
+    ]) {
+      threadUrl.searchParams.append("metadataHeaders", name);
+    }
+    const threadResponse = await fetch(threadUrl, {
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!threadResponse.ok) {
+      return {
+        ok: false,
+        error: `Gmail thread lookup failed with HTTP ${threadResponse.status}`,
+      };
+    }
+    const payload: unknown = await threadResponse.json().catch(() => null);
+    const messages =
+      isRecord(payload) && Array.isArray(payload.messages)
+        ? payload.messages
+            .map(gmailMetadataMessage)
+            .filter((message): message is GmailMetadataMessage => message !== null)
+        : [];
+    const sender = env.GMAIL_SENDER_EMAIL.trim().toLowerCase();
+    const reply =
+      messages
+        .filter((message) => {
+          const from = senderAddress(message.headers.get("from") ?? "");
+          return (
+            message.id !== original.id &&
+            message.internalDate > original.internalDate &&
+            from.length > 0 &&
+            from !== sender &&
+            !isAutomatedReply(message)
+          );
+        })
+        .sort((left, right) => left.internalDate - right.internalDate)[0] ?? null;
+    return { ok: true, threadId: original.threadId, reply };
+  } catch (error) {
+    return { ok: false, error: errorMessage(error) };
+  }
+}
+
+function buildFollowUpDraft(row: OutreachCaseRow): OutreachDraft {
+  const greeting = firstName(row.contact_name ?? "there");
+  const subject = row.draft_subject?.startsWith("Re:")
+    ? row.draft_subject
+    : `Re: ${row.draft_subject ?? `Interest in ${row.job_title} at ${row.company}`}`;
+  const paragraphs = [
+    `Hi ${greeting},`,
+    `I wanted to follow up on my note about the ${row.job_title} opportunity at ${row.company}. I remain very interested and would welcome a brief conversation if helpful.`,
+    "Would you be open to a quick call?",
+    "Thanks,\nYour name",
+  ];
+  return {
+    subject,
+    text: paragraphs.join("\n\n"),
+    html: [
+      `<p>Hi ${escapeHtml(greeting)},</p>`,
+      `<p>I wanted to follow up on my note about the ${escapeHtml(row.job_title)} opportunity at ${escapeHtml(row.company)}. I remain very interested and would welcome a brief conversation if helpful.</p>`,
+      "<p>Would you be open to a quick call?</p>",
+      "<p>Thanks,<br>Your name</p>",
+    ].join(""),
+  };
+}
+
+async function recordFollowUpAudit(
+  env: OutreachEnv,
+  caseId: number,
+  action: string,
+  actor: string,
+  channel: string | null,
+  revision: number | null,
+  now: number,
+): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO outreach_follow_up_audit
+       (case_id, action, actor, channel, draft_revision, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(caseId, action, actor, channel, revision, now)
+    .run();
+}
+
+function followUpMessageId(row: OutreachCaseRow): string {
+  return `job-radar-follow-up-${row.id}-r${row.follow_up_draft_revision}@job-radar.invalid`;
+}
+
+function mimeFollowUp(row: OutreachCaseRow, sender: string): string {
+  if (
+    !row.contact_email ||
+    !row.follow_up_draft_subject ||
+    !row.follow_up_draft_text ||
+    !row.follow_up_draft_html ||
+    !row.follow_up_outbound_message_id ||
+    !validEmail(row.contact_email) ||
+    !validEmail(sender) ||
+    /[\r\n]/.test(row.follow_up_draft_subject)
+  ) {
+    throw new Error("Follow-up draft contains invalid email fields");
+  }
+  const boundary = `job-radar-follow-up-${row.id}-${row.follow_up_draft_revision}`;
+  const encodedSubject = `=?UTF-8?B?${utf8Base64(row.follow_up_draft_subject)}?=`;
+  const originalMessageId = `<job-radar-${row.id}@job-radar.invalid>`;
+  return [
+    `From: Job Radar User <${sender}>`,
+    `To: ${row.contact_email}`,
+    `Reply-To: ${sender}`,
+    `Subject: ${encodedSubject}`,
+    `Message-ID: <${row.follow_up_outbound_message_id}>`,
+    `In-Reply-To: ${originalMessageId}`,
+    `References: ${originalMessageId}`,
+    "MIME-Version: 1.0",
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    "",
+    `--${boundary}`,
+    'Content-Type: text/plain; charset="UTF-8"',
+    "Content-Transfer-Encoding: 8bit",
+    "",
+    row.follow_up_draft_text,
+    "",
+    `--${boundary}`,
+    'Content-Type: text/html; charset="UTF-8"',
+    "Content-Transfer-Encoding: 8bit",
+    "",
+    row.follow_up_draft_html,
+    "",
+    `--${boundary}--`,
+    "",
+  ].join("\r\n");
+}
+
+async function sendFollowUpGmail(
+  env: OutreachEnv,
+  row: OutreachCaseRow,
+): Promise<
+  | { kind: "sent"; messageId: string }
+  | { kind: "rejected" | "indeterminate"; error: string }
+> {
+  let requestInFlight = false;
+  try {
+    const accessToken = await gmailAccessToken(env);
+    const raw = utf8Base64Url(mimeFollowUp(row, env.GMAIL_SENDER_EMAIL));
+    requestInFlight = true;
+    const response = await fetch(
+      "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          raw,
+          ...(row.follow_up_thread_id ? { threadId: row.follow_up_thread_id } : {}),
+        }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    requestInFlight = false;
+    const payload: unknown = await response.json().catch(() => null);
+    const messageId = isRecord(payload) ? stringValue(payload.id) : "";
+    if (response.ok && messageId) return { kind: "sent", messageId };
+    if (
+      response.ok ||
+      response.status === 408 ||
+      response.status === 429 ||
+      response.status >= 500
+    ) {
+      return {
+        kind: "indeterminate",
+        error: `Gmail follow-up send outcome was ambiguous (HTTP ${response.status})`,
+      };
+    }
+    return {
+      kind: "rejected",
+      error: `Gmail follow-up send failed with HTTP ${response.status}`,
+    };
+  } catch (error) {
+    return {
+      kind: requestInFlight ? "indeterminate" : "rejected",
+      error: errorMessage(error),
+    };
+  }
+}
+
+async function gmailFindByMessageId(
+  env: OutreachEnv,
+  messageId: string,
+): Promise<{ found: string | null } | { error: string }> {
+  try {
+    const accessToken = await gmailAccessToken(env);
+    const url = new URL("https://gmail.googleapis.com/gmail/v1/users/me/messages");
+    url.searchParams.set("q", `in:sent rfc822msgid:<${messageId}>`);
+    url.searchParams.set("maxResults", "1");
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) {
+      return { error: `Gmail search failed with HTTP ${response.status}` };
+    }
+    const payload: unknown = await response.json().catch(() => null);
+    const messages =
+      isRecord(payload) && Array.isArray(payload.messages) ? payload.messages : [];
+    const first = messages[0];
+    const id = isRecord(first) ? stringValue(first.id) : "";
+    return { found: id || null };
+  } catch (error) {
+    return { error: errorMessage(error) };
+  }
+}
+
+export function formatFollowUpReadyTelegram(input: {
+  company: string;
+  jobTitle: string;
+  contactName: string;
+  reviewUrl: string;
+  canSend?: boolean;
+}): string {
+  return [
+    input.canSend === false
+      ? "⏰ <b>Manual outreach follow-up due</b>"
+      : "✉️ <b>Follow-up draft ready for review</b>",
+    `${escapeHtml(input.company)} — ${escapeHtml(input.jobTitle)}`,
+    `To: <b>${escapeHtml(input.contactName)}</b>`,
+    `<a href="${escapeHtml(input.reviewUrl)}">${
+      input.canSend === false
+        ? "Review or dismiss reminder"
+        : "Review, edit, approve or dismiss"
+    }</a>`,
+  ].join("\n");
+}
+
+export async function processDueFollowUps(
+  env: OutreachEnv,
+  notify: OutreachNotifier,
+  now: number,
+): Promise<boolean> {
+  if (env.OUTREACH_ENABLED !== "true") return false;
+  const row = await env.DB.prepare(
+    `UPDATE outreach_cases
+     SET follow_up_status = 'checking', follow_up_reply_checked_at = ?, updated_at = ?
+     WHERE id = (
+       SELECT id FROM outreach_cases
+       WHERE status = 'sent' AND contact_method IS NOT NULL
+         AND follow_up_at IS NOT NULL AND follow_up_at <= ?
+         AND follow_up_done_at IS NULL AND reply_received_at IS NULL
+         AND (follow_up_status IS NULL OR (
+           follow_up_status = 'checking' AND follow_up_reply_checked_at <= ?
+         ))
+       ORDER BY follow_up_at ASC LIMIT 1
+     )
+     RETURNING *`,
+  )
+    .bind(now, now, now, now - CLAIM_DELAY_MS)
+    .first<OutreachCaseRow>();
+  if (!row) return false;
+
+  let threadId: string | null = null;
+  if (row.contact_method === "gmail") {
+    if (!row.gmail_message_id) return false;
+    const lookup = await gmailOriginalAndReplies(env, row.gmail_message_id);
+    if (!lookup.ok) {
+      await env.DB.prepare(
+        `UPDATE outreach_cases
+         SET follow_up_status = NULL, follow_up_at = ?,
+             follow_up_last_error = ?, updated_at = ?
+         WHERE id = ? AND follow_up_status = 'checking'`,
+      )
+        .bind(now + RETRY_DELAY_MS, lookup.error, now, row.id)
+        .run();
+      return true;
+    }
+    threadId = lookup.threadId;
+    if (lookup.reply) {
+      await env.DB.prepare(
+        `UPDATE outreach_cases
+         SET follow_up_status = 'reply_detected', follow_up_thread_id = ?,
+             reply_received_at = ?, reply_note = 'Detected automatically in Gmail',
+             follow_up_done_at = ?, outcome = 'replied', updated_at = ?,
+             follow_up_last_error = NULL
+         WHERE id = ? AND follow_up_status = 'checking'`,
+      )
+        .bind(lookup.threadId, lookup.reply.internalDate, now, now, row.id)
+        .run();
+      await recordFollowUpAudit(
+        env,
+        row.id,
+        "reply_detected",
+        "scheduler",
+        "gmail",
+        row.follow_up_draft_revision,
+        now,
+      );
+      return true;
+    }
+  }
+
+  const draft = buildFollowUpDraft(row);
+  const token = randomToken();
+  const reviewUrl = `${env.PUBLIC_BASE_URL.replace(/\/$/, "")}/outreach/follow-up/review?token=${encodeURIComponent(token)}`;
+  await env.DB.prepare(
+    `UPDATE outreach_cases
+     SET follow_up_status = 'awaiting_approval', follow_up_thread_id = ?,
+         follow_up_draft_subject = ?, follow_up_draft_text = ?,
+         follow_up_draft_html = ?, follow_up_approval_token_hash = ?,
+         follow_up_approval_expires_at = ?, follow_up_notified_at = ?,
+         updated_at = ?, follow_up_last_error = NULL
+     WHERE id = ? AND follow_up_status = 'checking'`,
+  )
+    .bind(
+      threadId,
+      draft.subject,
+      draft.text,
+      draft.html,
+      await sha256(token),
+      now + APPROVAL_LIFETIME_MS,
+      now,
+      now,
+      row.id,
+    )
+    .run();
+  await recordFollowUpAudit(
+    env,
+    row.id,
+    "draft_created",
+    "scheduler",
+    null,
+    row.follow_up_draft_revision,
+    now,
+  );
+  try {
+    await notify(
+      formatFollowUpReadyTelegram({
+        company: row.company,
+        jobTitle: row.job_title,
+        contactName: row.contact_name ?? "Hiring leader",
+        reviewUrl,
+        canSend: Boolean(row.contact_email && validEmail(row.contact_email)),
+      }),
+    );
+  } catch (error) {
+    await env.DB.prepare(
+      `UPDATE outreach_cases SET follow_up_last_error = ?, updated_at = ? WHERE id = ?`,
+    )
+      .bind(errorMessage(error), now, row.id)
+      .run();
+  }
+  return true;
+}
+
+export interface FollowUpDraftView {
+  id: number;
+  company: string;
+  jobTitle: string;
+  contactName: string | null;
+  contactEmail: string | null;
+  subject: string | null;
+  text: string | null;
+  status: OutreachCaseRow["follow_up_status"];
+  draftRevision: number;
+  approvalExpiresAt: number | null;
+  canApprove: boolean;
+  canReject: boolean;
+}
+
+async function loadOutreachCase(
+  env: OutreachEnv,
+  id: number,
+): Promise<OutreachCaseRow | null> {
+  return env.DB.prepare("SELECT * FROM outreach_cases WHERE id = ?")
+    .bind(id)
+    .first<OutreachCaseRow>();
+}
+
+function followUpSendError(
+  env: OutreachEnv,
+  row: OutreachCaseRow,
+  revision: number,
+  now: number,
+): string | null {
+  if (row.follow_up_status !== "awaiting_approval") {
+    return "This follow-up is not awaiting approval.";
+  }
+  if (
+    row.follow_up_approval_expires_at === null ||
+    row.follow_up_approval_expires_at < now ||
+    row.follow_up_draft_revision !== revision
+  ) {
+    return "This follow-up approval is stale or expired.";
+  }
+  if (
+    !row.contact_email ||
+    !validEmail(row.contact_email) ||
+    !row.follow_up_draft_subject ||
+    !row.follow_up_draft_text ||
+    !row.follow_up_draft_html ||
+    /[\r\n]/.test(row.follow_up_draft_subject) ||
+    !validEmail(env.GMAIL_SENDER_EMAIL)
+  ) {
+    return "The follow-up draft is incomplete or invalid.";
+  }
+  return null;
+}
+
+export async function getFollowUpDraftView(
+  env: OutreachEnv,
+  id: number,
+): Promise<FollowUpDraftView | null> {
+  const row = await loadOutreachCase(env, id);
+  if (!row) return null;
+  return {
+    id: row.id,
+    company: row.company,
+    jobTitle: row.job_title,
+    contactName: row.contact_name,
+    contactEmail: row.contact_email,
+    subject: row.follow_up_draft_subject,
+    text: row.follow_up_draft_text,
+    status: row.follow_up_status,
+    draftRevision: row.follow_up_draft_revision,
+    approvalExpiresAt: row.follow_up_approval_expires_at,
+    canApprove:
+      env.OUTREACH_ENABLED === "true" &&
+      followUpSendError(env, row, row.follow_up_draft_revision, Date.now()) === null,
+    canReject: row.follow_up_status === "awaiting_approval",
+  };
+}
+
+export async function updateFollowUpDraft(
+  env: OutreachEnv,
+  id: number,
+  subject: string,
+  text: string,
+  actor: string,
+  now: number,
+): Promise<FollowUpDraftView | null> {
+  const cleanSubject = subject.trim();
+  const cleanText = text.trim();
+  if (
+    !cleanSubject ||
+    cleanSubject.length > 240 ||
+    /[\r\n]/.test(cleanSubject) ||
+    !cleanText ||
+    cleanText.length > 10_000
+  ) {
+    throw new Error("Follow-up subject or body is invalid");
+  }
+  const html = cleanText
+    .split(/\n{2,}/)
+    .map((paragraph) => `<p>${escapeHtml(paragraph).replace(/\n/g, "<br>")}</p>`)
+    .join("");
+  const updated = await env.DB.prepare(
+    `UPDATE outreach_cases
+     SET follow_up_draft_subject = ?, follow_up_draft_text = ?,
+         follow_up_draft_html = ?, follow_up_draft_revision = follow_up_draft_revision + 1,
+         follow_up_approval_expires_at = ?, updated_at = ?
+     WHERE id = ? AND follow_up_status = 'awaiting_approval'
+     RETURNING id`,
+  )
+    .bind(cleanSubject, cleanText, html, now + APPROVAL_LIFETIME_MS, now, id)
+    .first<{ id: number }>();
+  if (!updated) return null;
+  await recordFollowUpAudit(env, id, "draft_edited", actor, "dashboard", null, now);
+  return getFollowUpDraftView(env, id);
+}
+
+export async function approveAndSendFollowUp(
+  env: OutreachEnv,
+  input: {
+    caseId: number;
+    expectedRevision: number;
+    actor: string;
+    channel: "dashboard" | "telegram";
+    now: number;
+  },
+): Promise<{ ok: boolean; status: string; message: string }> {
+  const row = await loadOutreachCase(env, input.caseId);
+  if (!row) return { ok: false, status: "not_found", message: "Follow-up not found." };
+  const invalid = followUpSendError(env, row, input.expectedRevision, input.now);
+  if (invalid) return { ok: false, status: "conflict", message: invalid };
+  const messageId = followUpMessageId(row);
+  const claimed = await env.DB.prepare(
+    `UPDATE outreach_cases
+     SET follow_up_status = 'sending', follow_up_send_attempted_at = ?,
+         follow_up_outbound_message_id = ?, updated_at = ?
+     WHERE id = ? AND follow_up_status = 'awaiting_approval'
+       AND follow_up_draft_revision = ? AND follow_up_approval_expires_at >= ?
+     RETURNING *`,
+  )
+    .bind(
+      input.now,
+      messageId,
+      input.now,
+      row.id,
+      input.expectedRevision,
+      input.now,
+    )
+    .first<OutreachCaseRow>();
+  if (!claimed) {
+    return { ok: false, status: "conflict", message: "This follow-up was already handled." };
+  }
+  const outcome = await sendFollowUpGmail(env, claimed);
+  if (outcome.kind === "sent") {
+    await env.DB.prepare(
+      `UPDATE outreach_cases
+       SET follow_up_status = 'sent', follow_up_sent_at = ?,
+           follow_up_gmail_message_id = ?, follow_up_done_at = ?,
+           follow_up_approval_token_hash = NULL, outcome = 'awaiting_reply',
+           updated_at = ?, follow_up_last_error = NULL
+       WHERE id = ?`,
+    )
+      .bind(input.now, outcome.messageId, input.now, input.now, row.id)
+      .run();
+    await recordFollowUpAudit(
+      env,
+      row.id,
+      "sent",
+      input.actor,
+      input.channel,
+      row.follow_up_draft_revision,
+      input.now,
+    );
+    return { ok: true, status: "sent", message: "Follow-up email sent." };
+  }
+  if (outcome.kind === "indeterminate") {
+    await env.DB.prepare(
+      `UPDATE outreach_cases
+       SET follow_up_status = 'send_unknown', follow_up_reconcile_attempts = 0,
+           follow_up_reconcile_next_at = ?, follow_up_approval_token_hash = NULL,
+           follow_up_last_error = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        input.now + RECONCILE_RETRY_DELAY_MS,
+        outcome.error,
+        input.now,
+        row.id,
+      )
+      .run();
+    return {
+      ok: true,
+      status: "send_unknown",
+      message: "Send status is unconfirmed and will be reconciled without resending.",
+    };
+  }
+  await env.DB.prepare(
+    `UPDATE outreach_cases
+     SET follow_up_status = 'send_failed', follow_up_approval_token_hash = NULL,
+         follow_up_last_error = ?, updated_at = ?
+     WHERE id = ?`,
+  )
+    .bind(outcome.error, input.now, row.id)
+    .run();
+  return { ok: false, status: "send_failed", message: "The follow-up send failed safely." };
+}
+
+export async function rejectFollowUp(
+  env: OutreachEnv,
+  input: {
+    caseId: number;
+    expectedRevision: number;
+    actor: string;
+    channel: "dashboard" | "telegram";
+    now: number;
+  },
+): Promise<{ ok: boolean; message: string }> {
+  const result = await env.DB.prepare(
+    `UPDATE outreach_cases
+     SET follow_up_status = 'rejected', follow_up_done_at = ?,
+         follow_up_approval_token_hash = NULL, updated_at = ?
+     WHERE id = ? AND follow_up_status = 'awaiting_approval'
+       AND follow_up_draft_revision = ?
+     RETURNING id`,
+  )
+    .bind(input.now, input.now, input.caseId, input.expectedRevision)
+    .first<{ id: number }>();
+  if (!result) return { ok: false, message: "This follow-up was already handled." };
+  await recordFollowUpAudit(
+    env,
+    input.caseId,
+    "rejected",
+    input.actor,
+    input.channel,
+    input.expectedRevision,
+    input.now,
+  );
+  return { ok: true, message: "Follow-up dismissed. No email was sent." };
+}
+
+function reconcileBackoffMs(attempts: number): number {
+  return Math.min(
+    RECONCILE_RETRY_DELAY_MS * 2 ** Math.min(attempts, 10),
+    RECONCILE_MAX_BACKOFF_MS,
+  );
+}
+
+export async function reconcileFollowUpSendUnknown(
+  env: OutreachEnv,
+  now: number,
+): Promise<boolean> {
+  if (env.OUTREACH_ENABLED !== "true") return false;
+  await env.DB.prepare(
+    `UPDATE outreach_cases
+     SET follow_up_status = 'send_unknown', follow_up_reconcile_attempts = 0,
+         follow_up_reconcile_next_at = ?, updated_at = ?,
+         follow_up_last_error = 'interrupted before send outcome'
+     WHERE follow_up_status = 'sending' AND follow_up_send_attempted_at <= ?`,
+  )
+    .bind(now, now, now - CLAIM_DELAY_MS)
+    .run();
+  const row = await env.DB.prepare(
+    `SELECT * FROM outreach_cases
+     WHERE follow_up_status = 'send_unknown'
+       AND follow_up_reconcile_next_at <= ?
+     ORDER BY follow_up_reconcile_next_at ASC LIMIT 1`,
+  )
+    .bind(now)
+    .first<OutreachCaseRow>();
+  if (!row?.follow_up_outbound_message_id) return false;
+  const found = await gmailFindByMessageId(env, row.follow_up_outbound_message_id);
+  if ("found" in found && found.found) {
+    await env.DB.prepare(
+      `UPDATE outreach_cases
+       SET follow_up_status = 'sent', follow_up_gmail_message_id = ?,
+           follow_up_sent_at = COALESCE(follow_up_sent_at, follow_up_send_attempted_at),
+           follow_up_done_at = ?, outcome = 'awaiting_reply',
+           follow_up_reconcile_next_at = NULL, follow_up_last_error = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(found.found, now, now, row.id)
+      .run();
+    return true;
+  }
+  const attempts = row.follow_up_reconcile_attempts + 1;
+  const exhausted = attempts >= MAX_RECONCILE_ATTEMPTS;
+  await env.DB.prepare(
+    `UPDATE outreach_cases
+     SET follow_up_reconcile_attempts = ?,
+         follow_up_reconcile_next_at = ?,
+         follow_up_last_error = ?, updated_at = ?
+     WHERE id = ?`,
+  )
+    .bind(
+      attempts,
+      exhausted ? now + RECONCILE_MAX_BACKOFF_MS : now + reconcileBackoffMs(attempts),
+      "error" in found ? found.error : "Message not found in Sent mailbox",
+      now,
+      row.id,
+    )
+    .run();
+  return true;
+}
+
 function htmlPage(title: string, body: string, status = 200): Response {
   return new Response(
     `<!doctype html>
@@ -1743,10 +2527,12 @@ async function approveDraft(
     await env.DB.prepare(
       `UPDATE outreach_cases
        SET status = 'sent', sent_at = ?, gmail_message_id = ?,
-           approval_token_hash = NULL, updated_at = ?, last_error = NULL
+           contact_method = 'gmail', follow_up_at = ?,
+           outcome = 'awaiting_reply', approval_token_hash = NULL,
+           updated_at = ?, last_error = NULL
        WHERE id = ?`,
     )
-      .bind(now, messageId, now, claimed.id)
+      .bind(now, messageId, now + FOLLOW_UP_DELAY_MS, now, claimed.id)
       .run();
     await notify(
       `✅ <b>Outreach email sent</b>\n${escapeHtml(claimed.company)} — ${escapeHtml(claimed.job_title)}\nTo: ${escapeHtml(claimed.contact_email ?? "")}`,
@@ -1806,6 +2592,114 @@ async function rejectDraft(
   );
 }
 
+async function followUpCaseForToken(
+  env: OutreachEnv,
+  token: string,
+): Promise<OutreachCaseRow | null> {
+  if (token.length < 32 || token.length > 100) return null;
+  return env.DB.prepare(
+    `SELECT * FROM outreach_cases
+     WHERE follow_up_approval_token_hash = ?
+       AND follow_up_status = 'awaiting_approval'
+       AND follow_up_approval_expires_at >= ?`,
+  )
+    .bind(await sha256(token), Date.now())
+    .first<OutreachCaseRow>();
+}
+
+async function followUpReviewPage(
+  request: Request,
+  env: OutreachEnv,
+): Promise<Response> {
+  const token = new URL(request.url).searchParams.get("token") ?? "";
+  const row = await followUpCaseForToken(env, token);
+  if (!row) {
+    return htmlPage(
+      "Follow-up unavailable",
+      "<h1>Follow-up unavailable</h1><p>This review link is invalid, expired or already used.</p>",
+      404,
+    );
+  }
+  return htmlPage(
+    "Review follow-up",
+    `<h1>Review follow-up</h1>
+<dl>
+  <dt>Company</dt><dd>${escapeHtml(row.company)}</dd>
+  <dt>Role</dt><dd>${escapeHtml(row.job_title)}</dd>
+  <dt>Recipient</dt><dd>${escapeHtml(row.contact_name ?? "Hiring leader")}</dd>
+  <dt>Subject</dt><dd>${escapeHtml(row.follow_up_draft_subject ?? "")}</dd>
+</dl>
+<p class="draft">${escapeHtml(row.follow_up_draft_text ?? "")}</p>
+<div class="actions">
+  <form method="post" action="/outreach/follow-up/approve">
+    <input type="hidden" name="token" value="${escapeHtml(token)}">
+    <button type="submit">Approve and send</button>
+  </form>
+  <form class="reject" method="post" action="/outreach/follow-up/reject">
+    <input type="hidden" name="token" value="${escapeHtml(token)}">
+    <button type="submit">Dismiss</button>
+  </form>
+</div>
+<p><a href="/dashboard/outreach">Edit in the dashboard</a></p>`,
+  );
+}
+
+async function approveFollowUpFromToken(
+  request: Request,
+  env: OutreachEnv,
+): Promise<Response> {
+  const form = await request.formData();
+  const token = stringValue(form.get("token"));
+  const row = await followUpCaseForToken(env, token);
+  if (!row) {
+    return htmlPage(
+      "Follow-up unavailable",
+      "<h1>Follow-up unavailable</h1><p>This review link is invalid, expired or already used.</p>",
+      409,
+    );
+  }
+  const result = await approveAndSendFollowUp(env, {
+    caseId: row.id,
+    expectedRevision: row.follow_up_draft_revision,
+    actor: "telegram-link",
+    channel: "telegram",
+    now: Date.now(),
+  });
+  return htmlPage(
+    result.ok ? "Follow-up handled" : "Follow-up not sent",
+    `<h1>${escapeHtml(result.message)}</h1>`,
+    result.ok ? 200 : 409,
+  );
+}
+
+async function rejectFollowUpFromToken(
+  request: Request,
+  env: OutreachEnv,
+): Promise<Response> {
+  const form = await request.formData();
+  const token = stringValue(form.get("token"));
+  const row = await followUpCaseForToken(env, token);
+  if (!row) {
+    return htmlPage(
+      "Follow-up unavailable",
+      "<h1>Follow-up unavailable</h1><p>This review link is invalid, expired or already used.</p>",
+      409,
+    );
+  }
+  const result = await rejectFollowUp(env, {
+    caseId: row.id,
+    expectedRevision: row.follow_up_draft_revision,
+    actor: "telegram-link",
+    channel: "telegram",
+    now: Date.now(),
+  });
+  return htmlPage(
+    result.ok ? "Follow-up dismissed" : "Follow-up unavailable",
+    `<h1>${escapeHtml(result.message)}</h1>`,
+    result.ok ? 200 : 409,
+  );
+}
+
 export async function handleOutreachRequest(
   request: Request,
   env: OutreachEnv,
@@ -1830,6 +2724,24 @@ export async function handleOutreachRequest(
   }
   if (request.method === "POST" && pathname === "/outreach/reject") {
     return rejectDraft(request, env, notify);
+  }
+  if (
+    request.method === "GET" &&
+    pathname === "/outreach/follow-up/review"
+  ) {
+    return followUpReviewPage(request, env);
+  }
+  if (
+    request.method === "POST" &&
+    pathname === "/outreach/follow-up/approve"
+  ) {
+    return approveFollowUpFromToken(request, env);
+  }
+  if (
+    request.method === "POST" &&
+    pathname === "/outreach/follow-up/reject"
+  ) {
+    return rejectFollowUpFromToken(request, env);
   }
   return new Response("Method not allowed", {
     status: 405,

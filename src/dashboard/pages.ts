@@ -907,8 +907,9 @@ export function renderJobs(
   }).join("");
 
   const rows = data.rows
-    .map(
-      (j) => `<tr>
+    .map((j) => {
+      const contacted = Boolean(j.contactedManuallyAt);
+      return `<tr>
         <td data-label="Company">${esc(j.company)}</td>
         <td data-label="Title">${extLink(j.url, j.title)}</td>
         <td data-label="Location">${dash(j.location)}</td>
@@ -916,8 +917,16 @@ export function renderJobs(
         <td data-label="Reason">${dash(j.reason)}</td>
         <td data-label="First seen">${fmtTime(j.firstObservedAt)}</td>
         <td data-label="Last seen">${fmtTime(j.lastObservedAt)}</td>
-      </tr>`,
-    )
+        <td data-label="Outreach">${
+          contacted
+            ? `<span class="badge badge-green">contacted ${esc(j.contactMethod ?? "")}</span>`
+            : `<button class="btn job-manual-contact" type="button"
+                 data-company="${esc(j.sourceCompany)}" data-job-id="${esc(j.jobId)}">
+                 Mark as contacted manually
+               </button>`
+        }</td>
+      </tr>`;
+    })
     .join("");
 
   const start = data.total === 0 ? 0 : q.offset + 1;
@@ -930,7 +939,7 @@ export function renderJobs(
   return `
     <div class="controls">${filters}</div>
     <div class="tablewrap"><table>
-      <thead><tr><th>Company</th><th>Title</th><th>Location</th><th>Decision</th><th>Reason</th><th>First seen</th><th>Last seen</th></tr></thead>
+      <thead><tr><th>Company</th><th>Title</th><th>Location</th><th>Decision</th><th>Reason</th><th>First seen</th><th>Last seen</th><th>Outreach</th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>
     <div class="pager">
@@ -939,6 +948,53 @@ export function renderJobs(
       <a class="btn" href="${esc(nextHref)}" aria-disabled="${nextDisabled ? "true" : "false"}">Next</a>
     </div>`;
 }
+
+export const jobsScript = `
+(function(){
+  var meta=document.querySelector('meta[name="job-radar-csrf"]');
+  var csrf=meta?meta.getAttribute('content'):'';
+  document.querySelectorAll('.job-manual-contact').forEach(function(button){
+    button.addEventListener('click',async function(){
+      var method=window.prompt('How did you contact them? Enter email, linkedin, phone, or other.','linkedin');
+      if(method===null)return;
+      method=method.trim().toLowerCase();
+      if(['email','linkedin','phone','other'].indexOf(method)<0){
+        window.alert('Enter email, linkedin, phone, or other.');
+        return;
+      }
+      var date=window.prompt('Contact date (YYYY-MM-DD)',new Date().toISOString().slice(0,10));
+      if(date===null)return;
+      var contactedAt=Date.parse(date+'T12:00:00');
+      if(!Number.isFinite(contactedAt)){
+        window.alert('Enter a valid date in YYYY-MM-DD format.');
+        return;
+      }
+      var note=window.prompt('Optional note (leave blank if none)','');
+      if(note===null)return;
+      button.disabled=true;
+      try{
+        var response=await fetch('/dashboard/api/jobs/manual-contact',{
+          method:'POST',
+          headers:{'content-type':'application/json','x-csrf-token':csrf},
+          body:JSON.stringify({
+            company:button.getAttribute('data-company'),
+            jobId:button.getAttribute('data-job-id'),
+            method:method,
+            contactedAt:contactedAt,
+            note:note.trim()||null
+          }),
+          credentials:'same-origin'
+        });
+        var data=await response.json().catch(function(){return {error:'Unexpected response'};});
+        if(!response.ok)throw new Error(data.error||'Could not save manual contact');
+        window.location.reload();
+      }catch(error){
+        window.alert(error instanceof Error?error.message:'Could not save manual contact');
+        button.disabled=false;
+      }
+    });
+  });
+})();`;
 
 // ---------------------------------------------------------------------------
 // Contacts
@@ -1143,6 +1199,11 @@ export function renderOutreach(data: {
             : '<span class="muted">—</span>'
         }</td>
         <td data-label="Updated">${fmtTime(Number(r.updated_at) || null)}</td>
+        <td data-label="Action">${
+          str(r.follow_up_status) === "awaiting_approval"
+            ? `<button class="btn primary" type="button" data-followup-review data-id="${esc(str(r.id))}">Review follow-up</button>`
+            : '<span class="muted">—</span>'
+        }</td>
       </tr>`;
     })
     .join("");
@@ -1155,11 +1216,96 @@ export function renderOutreach(data: {
       data.rows.length === 0
         ? `<p class="muted">No outreach cases yet.</p>`
         : `<div class="tablewrap"><table>
-             <thead><tr><th>Company</th><th>Role</th><th>Status</th><th>Contact</th><th>Email status</th><th>Updated</th></tr></thead>
+             <thead><tr><th>Company</th><th>Role</th><th>Status</th><th>Contact</th><th>Email status</th><th>Updated</th><th>Action</th></tr></thead>
              <tbody>${rows}</tbody>
            </table></div>`
-    }`;
+    }
+    <dialog id="followup-dialog" style="max-width:680px;width:calc(100% - 40px);border:0;border-radius:12px;padding:0">
+      <div class="card" style="margin:0">
+        <div style="display:flex;justify-content:space-between;gap:16px;align-items:center">
+          <h2 style="margin:0">Review follow-up</h2>
+          <button class="btn" type="button" id="followup-close">Close</button>
+        </div>
+        <div id="followup-body" style="margin-top:20px"></div>
+      </div>
+    </dialog>`;
 }
+
+export const outreachScript = `
+(function(){
+  var csrfMeta=document.querySelector('meta[name="job-radar-csrf"]');
+  var csrf=csrfMeta?csrfMeta.getAttribute('content'):'';
+  var dialog=document.getElementById('followup-dialog');
+  var body=document.getElementById('followup-body');
+  if(!dialog||!body)return;
+  document.getElementById('followup-close').addEventListener('click',function(){dialog.close();});
+  async function request(id,action,method,payload){
+    var options={method:method,headers:{},credentials:'same-origin'};
+    if(method!=='GET'){
+      options.headers={'content-type':'application/json','x-csrf-token':csrf};
+      options.body=JSON.stringify(payload||{});
+    }
+    var response=await fetch('/dashboard/api/outreach/follow-ups/'+encodeURIComponent(id)+'/'+action,options);
+    var data=await response.json().catch(function(){return {error:'Unexpected response'};});
+    if(!response.ok)throw new Error(data.error||data.message||'Request failed');
+    return data;
+  }
+  function render(view){
+    body.innerHTML='';
+    var details=document.createElement('p');
+    details.className='muted';
+    details.textContent=view.company+' — '+view.jobTitle+' · '+(view.contactName||'Hiring leader');
+    var subject=document.createElement('input');
+    subject.value=view.subject||'';
+    subject.maxLength=240;
+    subject.setAttribute('aria-label','Follow-up subject');
+    subject.style.width='100%';
+    var text=document.createElement('textarea');
+    text.value=view.text||'';
+    text.maxLength=10000;
+    text.rows=12;
+    text.setAttribute('aria-label','Follow-up body');
+    text.style.width='100%';
+    var actions=document.createElement('div');
+    actions.className='actions';
+    var save=document.createElement('button');
+    save.type='button';save.className='btn';save.textContent='Save changes';
+    var approve=document.createElement('button');
+    approve.type='button';approve.className='btn primary';approve.textContent='Approve and send';
+    approve.disabled=!view.canApprove;
+    var dismiss=document.createElement('button');
+    dismiss.type='button';dismiss.className='btn';dismiss.textContent='Dismiss';
+    dismiss.disabled=!view.canReject;
+    var status=document.createElement('span');
+    status.className='form-status';status.setAttribute('role','status');
+    actions.append(save,approve,dismiss,status);
+    body.append(details,subject,text,actions);
+    save.addEventListener('click',async function(){
+      status.textContent='Saving…';
+      try{view=await request(view.id,'draft','PUT',{subject:subject.value,text:text.value});render(view);}
+      catch(error){status.textContent=error instanceof Error?error.message:'Save failed';}
+    });
+    approve.addEventListener('click',async function(){
+      if(!window.confirm('Send this follow-up email now?'))return;
+      status.textContent='Sending…';approve.disabled=true;
+      try{var result=await request(view.id,'approve','POST',{revision:view.draftRevision});status.textContent=result.message;setTimeout(function(){window.location.reload();},600);}
+      catch(error){status.textContent=error instanceof Error?error.message:'Send failed';approve.disabled=false;}
+    });
+    dismiss.addEventListener('click',async function(){
+      if(!window.confirm('Dismiss this follow-up without sending?'))return;
+      status.textContent='Dismissing…';dismiss.disabled=true;
+      try{var result=await request(view.id,'reject','POST',{revision:view.draftRevision});status.textContent=result.message;setTimeout(function(){window.location.reload();},600);}
+      catch(error){status.textContent=error instanceof Error?error.message:'Dismiss failed';dismiss.disabled=false;}
+    });
+  }
+  document.querySelectorAll('[data-followup-review]').forEach(function(button){
+    button.addEventListener('click',async function(){
+      body.textContent='Loading…';dialog.showModal();
+      try{render(await request(button.getAttribute('data-id'),'draft','GET'));}
+      catch(error){body.textContent=error instanceof Error?error.message:'Could not load follow-up';}
+    });
+  });
+})();`;
 
 // ---------------------------------------------------------------------------
 // Settings
